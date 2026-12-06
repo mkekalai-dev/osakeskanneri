@@ -11,7 +11,9 @@ UUTTA: Interaktiivinen AI-Yhteenveto valitusta osakkeesta:
 import sys
 import io
 import os
+import math
 import time
+import random
 from datetime import datetime
 import concurrent.futures
 import requests
@@ -19,142 +21,274 @@ import pandas as pd
 import yfinance as yf
 import streamlit as st
 
-# Määritellään sivun asetukset mobiiliystävällisiksi
-st.set_page_config(
-    page_title="Laatuyhtiöt Alennuksessa",
-    page_icon="🎯",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+# Skannauksen vakaus- ja rinnakkaisuusparametrit
+MAX_WORKERS_PRIMARY = 5
+MAX_WORKERS_RETRY = 2
+RETRY_COOLDOWN_SECONDS = 2.5
+ATH_BATCH_CHUNK_SIZE = 100
+MAX_CACHEABLE_FAILURE_RATIO = 0.10
 
-# Tyylittely
-st.markdown("""
-<style>
-    .metric-card {
-        background-color: #1e293b;
-        border-radius: 10px;
-        padding: 16px;
-        border: 1px solid #334155;
-    }
-    .stDataFrame {
-        border-radius: 10px;
-        overflow: hidden;
-    }
-    .ai-box {
-        background-color: #0f172a;
-        border: 1px solid #38bdf8;
-        border-radius: 12px;
-        padding: 20px;
-        margin-top: 15px;
-        margin-bottom: 25px;
-        color: #f8fafc;
-        line-height: 1.6;
-    }
-    .strength-card {
-        background-color: rgba(16, 185, 129, 0.12);
-        border-left: 4px solid #10b981;
-        padding: 14px;
-        border-radius: 8px;
-        margin-bottom: 12px;
-    }
-    .weakness-card {
-        background-color: rgba(239, 68, 68, 0.12);
-        border-left: 4px solid #ef4444;
-        padding: 14px;
-        border-radius: 8px;
-        margin-bottom: 12px;
-    }
-</style>
-""", unsafe_allow_html=True)
+STRING_DISPLAY_COLUMNS = ['Fwd P/E 27', 'Fwd P/E 28', 'ROE (%)', 'Liikevoitto-%', 'Velka/OmaP (%)']
+
+FALLBACK_SP500 = [
+    "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "ADBE", "NKE", "SBUX", "LULU",
+    "V", "MA", "COST", "CRM", "INTU", "QCOM", "UNH", "ZTS", "DVA", "AMP",
+    "DECK", "CF", "CLX", "BMY", "ALL"
+]
+
+FALLBACK_NORDICS = {
+    "Suomi": ["NESTE.HE", "KNEBV.HE", "UPM.HE", "SAMPO.HE", "WRT1V.HE", "METSO.HE", "KESKOB.HE", "ELISA.HE", "VALMT.HE", "ORNBV.HE", "NOKIA.HE", "TIETO.HE", "HUH1V.HE", "MANTA.HE", "KCR.HE", "NDA-FI.HE", "HARVIA.HE", "QTCOM.HE", "REG1V.HE", "KEMPOWR.HE", "MEKKO.HE", "PUUILO.HE", "TOKMAN.HE", "OLVAS.HE"],
+    "Ruotsi": ["ATCO-A.ST", "INVE-B.ST", "NIBE-B.ST", "ASSA-B.ST", "HEXA-B.ST", "EVO.ST", "SAND.ST", "VOLV-B.ST", "EPI-A.ST", "ALFA.ST", "HM-B.ST", "AZN.ST", "SWED-A.ST", "THULE.ST", "INDT.ST", "LATO-B.ST"],
+    "Tanska": ["NOVO-B.CO", "DSV.CO", "COLO-B.CO", "ORSTED.CO", "DEMANT.CO", "VWS.CO", "PNDORA.CO", "ISS.CO"],
+    "Norja": ["EQNR.OL", "KOG.OL", "TOM.OL", "MOWI.OL", "DNB.OL", "YAR.OL", "TEL.OL", "BOUV.OL"]
+}
+
+
+class _UncacheableScanResult(Exception):
+    """Estää vajaan tai varalistalla tehdyn skannauksen lukittumisen välimuistiin."""
+    def __init__(self, records, stats):
+        super().__init__("Uncacheable scan result")
+        self.records = records
+        self.stats = stats
+
 
 # -------------------------------------------------------------
-# 1. DYNAAMISET TICKER-HAUT
+# 1. DYNAAMISET TICKER-HAUT (EI LUKITSE VARALISTAA VÄLIMUISTIIN)
 # -------------------------------------------------------------
 
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
+def _fetch_sp500_tickers_live():
+    """Hakee S&P 500 -osakkeet dynaamisesti Wikipediasta. Nostaa virheen epäonnistuessa."""
+    r = requests.get(
+        'https://en.wikipedia.org/wiki/List_of_S%26P_500_companies',
+        headers={'User-Agent': 'Mozilla/5.0'},
+        timeout=15
+    )
+    r.raise_for_status()
+    tables = pd.read_html(io.StringIO(r.text))
+    symbols = (
+        tables[0]['Symbol']
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.replace('.', '-', regex=False)
+        .tolist()
+    )
+    symbols = list(dict.fromkeys(s for s in symbols if s))
+    if not symbols:
+        raise ValueError("S&P 500 ticker-lista on tyhjä")
+    return symbols
+
+
 def fetch_sp500_tickers():
-    """Hakee S&P 500 -osakkeet dynaamisesti Wikipediasta."""
+    """Palauttaa (tickers, used_fallback). Varalistaa ei tallenneta välimuistiin."""
     try:
-        r = requests.get('https://en.wikipedia.org/wiki/List_of_S%26P_500_companies', headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
-        tables = pd.read_html(io.StringIO(r.text))
-        return tables[0]['Symbol'].str.replace('.', '-', regex=False).tolist()
+        return list(_fetch_sp500_tickers_live()), False
     except Exception:
-        return ["AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "ADBE", "NKE", "SBUX", "LULU", "V", "MA", "COST", "CRM", "INTU", "QCOM", "UNH", "ZTS", "DVA", "AMP", "DECK", "CF", "CLX", "BMY", "ALL"]
+        return list(FALLBACK_SP500), True
 
-@st.cache_data(ttl=86400)
-def fetch_nordic_tickers():
-    """Hakee Pohjoismaiden pörssilistat dynaamisesti avoimesta pörssidatasta."""
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _fetch_nordic_tickers_live():
+    """Hakee Pohjoismaiden pörssilistat dynaamisesti avoimesta pörssidatasta. Nostaa virheen epäonnistuessa."""
     url = 'https://raw.githubusercontent.com/alvarobartt/investpy/master/investpy/resources/stocks.csv'
-    try:
-        df = pd.read_csv(url)
-        # Suomi (.HE)
-        fi = df[df['country'] == 'finland']['symbol'].dropna().apply(lambda s: f"{s.upper()}.HE").tolist()
-        # Ruotsi (.ST)
-        def clean_swe(s):
-            s = str(s).strip()
-            if len(s) > 1 and s[-1] in ['a', 'b']:
-                return f"{s[:-1].upper()}-{s[-1].upper()}.ST"
-            return f"{s.upper()}.ST"
-        se = df[df['country'] == 'sweden']['symbol'].dropna().apply(clean_swe).tolist()
-        # Tanska (.CO)
-        def clean_dk(s):
-            s = str(s).strip()
-            if len(s) > 1 and s[-1] in ['a', 'b']:
-                return f"{s[:-1].upper()}-{s[-1].upper()}.CO"
-            return f"{s.upper()}.CO"
-        dk = df[df['country'] == 'denmark']['symbol'].dropna().apply(clean_dk).tolist()
-        # Norja (.OL)
-        no = df[df['country'] == 'norway']['symbol'].dropna().apply(lambda s: f"{s.upper()}.OL").tolist()
+    r = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=15)
+    r.raise_for_status()
+    df = pd.read_csv(io.StringIO(r.text))
 
-        return {
-            "Suomi": fi,
-            "Ruotsi": se,
-            "Tanska": dk,
-            "Norja": no
-        }
+    # Suomi (.HE)
+    fi = df[df['country'] == 'finland']['symbol'].dropna().apply(lambda s: f"{str(s).strip().upper()}.HE").tolist()
+
+    # Ruotsi (.ST)
+    def clean_swe(s):
+        s = str(s).strip()
+        if len(s) > 1 and s[-1] in ['a', 'b']:
+            return f"{s[:-1].upper()}-{s[-1].upper()}.ST"
+        return f"{s.upper()}.ST"
+    se = df[df['country'] == 'sweden']['symbol'].dropna().apply(clean_swe).tolist()
+
+    # Tanska (.CO)
+    def clean_dk(s):
+        s = str(s).strip()
+        if len(s) > 1 and s[-1] in ['a', 'b']:
+            return f"{s[:-1].upper()}-{s[-1].upper()}.CO"
+        return f"{s.upper()}.CO"
+    dk = df[df['country'] == 'denmark']['symbol'].dropna().apply(clean_dk).tolist()
+
+    # Norja (.OL)
+    no = df[df['country'] == 'norway']['symbol'].dropna().apply(lambda s: f"{str(s).strip().upper()}.OL").tolist()
+
+    nordics = {
+        "Suomi": list(dict.fromkeys(fi)),
+        "Ruotsi": list(dict.fromkeys(se)),
+        "Tanska": list(dict.fromkeys(dk)),
+        "Norja": list(dict.fromkeys(no)),
+    }
+    if not any(nordics.values()):
+        raise ValueError("Pohjoismaiden ticker-lista on tyhjä")
+    return nordics
+
+
+def fetch_nordic_tickers():
+    """Palauttaa (nordics_dict, used_fallback). Varalistaa ei tallenneta välimuistiin."""
+    try:
+        live = _fetch_nordic_tickers_live()
+        return {k: list(v) for k, v in live.items()}, False
     except Exception:
-        return {
-            "Suomi": ["NESTE.HE", "KNEBV.HE", "UPM.HE", "SAMPO.HE", "WRT1V.HE", "METSO.HE", "KESKOB.HE", "ELISA.HE", "VALMT.HE", "ORNBV.HE", "NOKIA.HE", "TIETO.HE", "HUH1V.HE", "MANTA.HE", "KCR.HE", "NDA-FI.HE", "HARVIA.HE", "QTCOM.HE", "REG1V.HE", "KEMPOWR.HE", "MEKKO.HE", "PUUILO.HE", "TOKMAN.HE", "OLVAS.HE"],
-            "Ruotsi": ["ATCO-A.ST", "INVE-B.ST", "NIBE-B.ST", "ASSA-B.ST", "HEXA-B.ST", "EVO.ST", "SAND.ST", "VOLV-B.ST", "EPI-A.ST", "ALFA.ST", "HM-B.ST", "AZN.ST", "SWED-A.ST", "THULE.ST", "INDT.ST", "LATO-B.ST"],
-            "Tanska": ["NOVO-B.CO", "DSV.CO", "COLO-B.CO", "ORSTED.CO", "DEMANT.CO", "VWS.CO", "PNDORA.CO", "ISS.CO"],
-            "Norja": ["EQNR.OL", "KOG.OL", "TOM.OL", "MOWI.OL", "DNB.OL", "YAR.OL", "TEL.OL", "BOUV.OL"]
-        }
+        return {k: list(v) for k, v in FALLBACK_NORDICS.items()}, True
+
 
 # -------------------------------------------------------------
-# 2. FUNDAMENTTIEN JA DIPPILUKUJEN ANALYYSI
+# 2. FUNDAMENTTIEN JA DIPPILUKUJEN ANALYYSI (RETRY + BATCH ATH)
 # -------------------------------------------------------------
 
-def analyze_ticker(sym, region):
-    """Analysoi yksittäisen osakkeen fundamentit virhesuojatusti."""
+def _is_rate_limit_error(exc):
+    """Tunnistaa Yahoo Financen rate limit -virheet."""
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return (
+        "ratelimit" in name
+        or "429" in msg
+        or "too many requests" in msg
+        or "rate limit" in msg
+    )
+
+
+def batch_fetch_ath_highs(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
+    """Hakee 5 vuoden huippukurssit (ATH) erissä kuukausidatasta ylimääräisten API-kutsujen välttämiseksi."""
+    unique_syms = list(dict.fromkeys(symbols))
+    if not unique_syms:
+        return {}
+
+    ath_map = {}
+    for start_idx in range(0, len(unique_syms), chunk_size):
+        chunk = unique_syms[start_idx:start_idx + chunk_size]
+        df = None
+        for attempt in range(2):
+            try:
+                df = yf.download(
+                    chunk,
+                    period="5y",
+                    interval="1mo",
+                    group_by="ticker",
+                    auto_adjust=True,
+                    threads=False,
+                    progress=False,
+                    timeout=15,
+                )
+                break
+            except Exception as exc:
+                if attempt == 0 and _is_rate_limit_error(exc):
+                    time.sleep(1.5 + random.uniform(0.2, 0.6))
+                else:
+                    df = None
+                    break
+
+        if df is not None and not df.empty:
+            if isinstance(df.columns, pd.MultiIndex):
+                level0 = set(df.columns.get_level_values(0))
+                for sym in chunk:
+                    if sym in level0:
+                        try:
+                            sub = df[sym]
+                            if 'High' in sub.columns:
+                                highs = pd.to_numeric(sub['High'], errors='coerce').dropna()
+                                if not highs.empty:
+                                    val = float(highs.max())
+                                    if math.isfinite(val) and val > 0:
+                                        ath_map[sym] = val
+                        except Exception:
+                            continue
+            elif len(chunk) == 1 and 'High' in df.columns:
+                try:
+                    highs = pd.to_numeric(df['High'], errors='coerce').dropna()
+                    if not highs.empty:
+                        val = float(highs.max())
+                        if math.isfinite(val) and val > 0:
+                            ath_map[chunk[0]] = val
+                except Exception:
+                    pass
+
+        if start_idx + chunk_size < len(unique_syms):
+            time.sleep(0.2)
+
+    return ath_map
+
+
+def _fetch_ticker_info_with_retry(sym, max_retries=3):
+    """Hakee yhtiön info-sanakirjan uudelleenyrityksellä ja eksponentiaalisella viiveellä."""
+    price_keys = ('currentPrice', 'regularMarketPrice', 'previousClose', 'regularMarketPreviousClose')
+    last_status = "no_data"
+
+    for attempt in range(max_retries + 1):
+        try:
+            t = yf.Ticker(sym)
+            info = t.info
+            if isinstance(info, dict) and any(info.get(k) for k in price_keys):
+                return t, info, "ok"
+
+            # Tyhjä/vajaa vastaus voi olla joko delistattu symboli tai ohimenevä rajoitus; varmistetaan kerran.
+            last_status = "no_data"
+            if attempt < 1:
+                time.sleep(0.5 + random.uniform(0.1, 0.3))
+                continue
+            return t, info if isinstance(info, dict) else {}, "no_data"
+        except Exception as exc:
+            is_rl = _is_rate_limit_error(exc)
+            last_status = "rate_limited" if is_rl else "error"
+            if attempt < max_retries:
+                base_delay = (1.5 if is_rl else 0.6) * (2 ** attempt)
+                time.sleep(base_delay + random.uniform(0.15, 0.5))
+            else:
+                return None, None, last_status
+
+    return None, None, last_status
+
+
+def analyze_ticker(sym, region, ath_map=None):
+    """Analysoi yksittäisen osakkeen fundamentit. Palauttaa (record_dict | None, status)."""
+    t, i, status = _fetch_ticker_info_with_retry(sym)
+    if status != "ok" or not i:
+        return None, status
+
     try:
-        t = yf.Ticker(sym)
-        i = t.info
-        if not i or ('currentPrice' not in i and 'regularMarketPrice' not in i):
-            return None
-
-        price = i.get('currentPrice') or i.get('regularMarketPrice')
+        price = (
+            i.get('currentPrice')
+            or i.get('regularMarketPrice')
+            or i.get('previousClose')
+            or i.get('regularMarketPreviousClose')
+        )
         high52 = i.get('fiftyTwoWeekHigh')
         market_cap = i.get('marketCap')
 
-        if not price or not high52 or high52 <= 0:
-            return None
+        if not price or price <= 0 or not high52 or high52 <= 0:
+            return None, "no_data"
 
         # 52v Dippi
         d52 = round(((price - high52) / high52) * 100, 1)
 
-        # ATH Dippi
-        try:
-            hist = t.history(period="5y")
-            ath = hist['High'].max() if (hist is not None and not hist.empty) else high52
-        except Exception:
-            ath = high52
-        d_ath = round(((price - ath) / ath) * 100, 1) if ath and ath > 0 else d52
+        # ATH Dippi (käytetään ensisijaisesti erähaettua 5v huippua)
+        ath = None
+        if ath_map is not None:
+            ath = ath_map.get(sym)
+        else:
+            try:
+                hist = t.history(period="5y")
+                if hist is not None and not hist.empty and 'High' in hist.columns:
+                    h_max = float(hist['High'].max())
+                    if math.isfinite(h_max) and h_max > 0:
+                        ath = h_max
+            except Exception:
+                ath = None
+
+        ath = max(v for v in (ath, high52, price) if v is not None and v > 0)
+        d_ath = round(((price - ath) / ath) * 100, 1)
 
         # Laatumittarit
         roe = i.get('returnOnEquity')
-        roe_val = round(roe * 100, 1) if roe else None
+        roe_val = round(roe * 100, 1) if roe is not None else None
         op_margin = i.get('operatingMargins')
-        op_margin_val = round(op_margin * 100, 1) if op_margin else None
+        op_margin_val = round(op_margin * 100, 1) if op_margin is not None else None
         debt_eq = i.get('debtToEquity')
 
         # Forward P/E 2027 ja 2028
@@ -187,12 +321,16 @@ def analyze_ticker(sym, region):
                     for k in ['Cash Dividends Paid', 'Common Stock Dividend Paid']:
                         if k in cf.index:
                             v = cf.loc[k].dropna()
-                            if not v.empty: dp = abs(float(v.iloc[0])); break
+                            if not v.empty:
+                                dp = abs(float(v.iloc[0]))
+                                break
                     bp = 0.0
                     for k in ['Repurchase Of Capital Stock', 'Common Stock Payments']:
                         if k in cf.index:
                             v = cf.loc[k].dropna()
-                            if not v.empty: bp = abs(float(v.iloc[0])); break
+                            if not v.empty:
+                                bp = abs(float(v.iloc[0]))
+                                break
                     div_y = round((dp / market_cap) * 100, 2)
                     bb_y = round((bp / market_cap) * 100, 2)
                     tot_yield = round(div_y + bb_y, 2)
@@ -222,64 +360,135 @@ def analyze_ticker(sym, region):
             "_roe": roe_val,
             "_yield": tot_yield,
             "_mcap": market_cap or 0
-        }
-    except Exception:
-        return None
+        }, "ok"
+    except Exception as exc:
+        return None, "rate_limited" if _is_rate_limit_error(exc) else "error"
+
 
 # -------------------------------------------------------------
-# 3. KOKO SKANNAUKSEN SUORITUS (VÄLIMUISTISSA + FALLBACK)
+# 3. MARKKINAKOHTAINEN VÄLIMUISTITETTU SKANNAUS + PISTEYTYS
 # -------------------------------------------------------------
+
+def _get_market_tickers(region):
+    """Hakee yksittäisen markkinan ticker-listan sekä tiedon käytettiinkö varalistaa."""
+    if region == "USA (S&P 500)":
+        return fetch_sp500_tickers()
+    nordics, used_fallback = fetch_nordic_tickers()
+    return nordics.get(region, []), used_fallback
+
+
+def _execute_market_scan(region, tickers, used_fallback=False):
+    """Suorittaa yhden markkinan skannauksen maltillisella rinnakkaisuudella + jäähdyttelykierroksella."""
+    unique_tickers = list(dict.fromkeys(tickers))
+    ath_map = batch_fetch_ath_highs(unique_tickers)
+
+    results_by_sym = {}
+    no_data_syms = set()
+    retry_syms = []
+
+    # Kierros 1: maltillinen rinnakkaisuus
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS_PRIMARY) as executor:
+        future_map = {executor.submit(analyze_ticker, s, region, ath_map): s for s in unique_tickers}
+        for future in concurrent.futures.as_completed(future_map):
+            sym = future_map[future]
+            try:
+                res, status = future.result()
+            except Exception:
+                retry_syms.append(sym)
+                continue
+
+            if status == "ok" and res:
+                results_by_sym[sym] = res
+            elif status == "no_data":
+                no_data_syms.add(sym)
+            else:
+                retry_syms.append(sym)
+
+    # Kierros 2: jäähdyttely + uudelleenyritys vain ohimeneville virheille / rate limiteille
+    still_rate_limited = set()
+    still_error = set()
+    recovered_count = 0
+
+    if retry_syms:
+        time.sleep(RETRY_COOLDOWN_SECONDS)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS_RETRY) as executor:
+            future_map = {executor.submit(analyze_ticker, s, region, ath_map): s for s in retry_syms}
+            for future in concurrent.futures.as_completed(future_map):
+                sym = future_map[future]
+                try:
+                    res, status = future.result()
+                except Exception as exc:
+                    if _is_rate_limit_error(exc):
+                        still_rate_limited.add(sym)
+                    else:
+                        still_error.add(sym)
+                    continue
+
+                if status == "ok" and res:
+                    results_by_sym[sym] = res
+                    recovered_count += 1
+                elif status == "no_data":
+                    no_data_syms.add(sym)
+                elif status == "rate_limited":
+                    still_rate_limited.add(sym)
+                else:
+                    still_error.add(sym)
+
+    # Säilytetään deterministinen järjestys
+    records = [results_by_sym[s] for s in unique_tickers if s in results_by_sym]
+    stats = {
+        "region": region,
+        "targets": len(unique_tickers),
+        "analyzed": len(records),
+        "no_data": len(no_data_syms),
+        "rate_limited": len(still_rate_limited),
+        "errors": len(still_error),
+        "retried": len(retry_syms),
+        "recovered_on_retry": recovered_count,
+        "used_fallback_list": used_fallback,
+        "cached": True,
+    }
+    return records, stats
+
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def run_cached_scan(selected_regions, min_mcap_millions=100):
-    """Suorittaa haun tai käyttää valmiiksi tallennettua dataa fallbackina."""
-    sp500 = fetch_sp500_tickers()
-    nordics = fetch_nordic_tickers()
+def _scan_single_market_cached(region):
+    """Välimuistittaa yksittäisen markkinan tulokset 6 tunniksi, jos skannaus onnistui luotettavasti."""
+    tickers, used_fallback = _get_market_tickers(region)
+    records, stats = _execute_market_scan(region, tickers, used_fallback=used_fallback)
 
-    targets = []
-    if "USA (S&P 500)" in selected_regions:
-        for s in sp500:
-            targets.append((s, "USA (S&P 500)"))
-    for reg in ["Suomi", "Ruotsi", "Tanska", "Norja"]:
-        if reg in selected_regions and reg in nordics:
-            for s in nordics[reg]:
-                targets.append((s, reg))
+    failed_count = stats["rate_limited"] + stats["errors"]
+    failure_ratio = failed_count / stats["targets"] if stats["targets"] > 0 else 0.0
 
-    results = []
-    # Rinnakkaishaku
+    # Ei lukita välimuistiin varalistalla tehtyä, tyhjää tai pahasti rajoitettua ajoa
+    if used_fallback or (stats["targets"] > 0 and stats["analyzed"] == 0) or failure_ratio >= MAX_CACHEABLE_FAILURE_RATIO:
+        stats["cached"] = False
+        raise _UncacheableScanResult(records, stats)
+
+    return records, stats
+
+
+def scan_single_market(region):
+    """Hakee yksittäisen markkinan yhtiöt. Vajaita ajoja ei tallenneta välimuistiin."""
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
-            future_map = {executor.submit(analyze_ticker, s, r): s for s, r in targets}
-            for future in concurrent.futures.as_completed(future_map):
-                res = future.result()
-                if res and res["Market Cap (M€/$)"] >= min_mcap_millions:
-                    results.append(res)
-    except Exception:
-        pass
+        return _scan_single_market_cached(region)
+    except _UncacheableScanResult as uncached:
+        return uncached.records, uncached.stats
 
-    # Jos livehaku palauttaa vähän tuloksia (esim. rate limit), ladataan aiemmin tallennettu CSV
-    if len(results) < 10 and os.path.exists("synteesi_sp500_nordic.csv"):
-        try:
-            cached_df = pd.read_csv("synteesi_sp500_nordic.csv")
-            # Muutetaan sarakkeet string-tyyppisiksi PyArrow-yhteensopivuuden takaamiseksi
-            for col in ['Fwd P/E 27', 'Fwd P/E 28', 'ROE (%)', 'Liikevoitto-%', 'Velka/OmaP (%)']:
-                if col in cached_df.columns:
-                    cached_df[col] = cached_df[col].astype(str)
-            return cached_df
-        except Exception:
-            pass
 
-    if not results:
+def build_scored_dataframe(records):
+    """Laskee synteesipisteet (33.3% Fwd P/E 27 + 33.3% ROE + 33.3% Omistajapalautus) ja muotoilee taulukon."""
+    if not records:
         return pd.DataFrame()
 
-    df = pd.DataFrame(results)
+    df = pd.DataFrame(records)
 
-    # Synteesipisteet: 33.3% Fwd P/E 27 + 33.3% ROE + 33.3% Omistajapalautus
     def pe_to_score(v):
         try:
             val = float(v)
             return 1.0 / val if 0 < val < 80 else 0.0
-        except: return 0.0
+        except Exception:
+            return 0.0
 
     df['_pe_s'] = df['_pe27'].apply(pe_to_score).rank(pct=True) * 100
     df['_roe_s'] = df['_roe'].apply(lambda v: max(float(v), 0) if pd.notna(v) and v != '-' else 0).rank(pct=True) * 100
@@ -287,14 +496,62 @@ def run_cached_scan(selected_regions, min_mcap_millions=100):
 
     df['Synteesi (0-100)'] = (0.3333 * df['_pe_s'] + 0.3333 * df['_roe_s'] + 0.3334 * df['_yd_s']).round(1)
 
-    df = df.drop(columns=['_pe27', '_roe', '_yield', '_mcap', '_pe_s', '_roe_s', '_yd_s']).sort_values(by="Synteesi (0-100)", ascending=False).reset_index(drop=True)
-    
+    drop_cols = [c for c in ['_pe27', '_roe', '_yield', '_mcap', '_pe_s', '_roe_s', '_yd_s'] if c in df.columns]
+    df = df.drop(columns=drop_cols).sort_values(by=["Synteesi (0-100)", "Symboli"], ascending=[False, True]).reset_index(drop=True)
+
     # Varmistetaan että kaikki tekstisarakkeet ovat puhtaita stringejä PyArrow-virheiden estämiseksi
-    for col in ['Fwd P/E 27', 'Fwd P/E 28', 'ROE (%)', 'Liikevoitto-%', 'Velka/OmaP (%)']:
+    for col in STRING_DISPLAY_COLUMNS:
         if col in df.columns:
             df[col] = df[col].astype(str)
-            
+
     return df
+
+
+def run_cached_scan(selected_regions):
+    """Yhdistää valittujen markkinoiden välimuistitetut tulokset ilman että liukusäätimet käynnistävät uutta skannausta."""
+    normalized_regions = tuple(sorted(dict.fromkeys(selected_regions)))
+    all_records = []
+    seen_symbols = set()
+    per_market_stats = []
+
+    for region in normalized_regions:
+        records, stats = scan_single_market(region)
+        per_market_stats.append(stats)
+        for rec in records:
+            sym = rec.get("Symboli")
+            if sym not in seen_symbols:
+                seen_symbols.add(sym)
+                all_records.append(rec)
+
+    summary = {
+        "total_targets": sum(s["targets"] for s in per_market_stats),
+        "total_analyzed": len(all_records),
+        "total_no_data": sum(s["no_data"] for s in per_market_stats),
+        "total_rate_limited": sum(s["rate_limited"] for s in per_market_stats),
+        "total_errors": sum(s["errors"] for s in per_market_stats),
+        "total_recovered": sum(s["recovered_on_retry"] for s in per_market_stats),
+        "used_fallback_list": any(s["used_fallback_list"] for s in per_market_stats),
+        "uncached_markets": [s["region"] for s in per_market_stats if not s["cached"]],
+        "used_csv_fallback": False,
+        "per_market": per_market_stats,
+    }
+
+    # Jos livehaku palauttaa vähän tuloksia (esim. rate limit), ladataan aiemmin tallennettu CSV
+    if len(all_records) < 10 and os.path.exists("synteesi_sp500_nordic.csv"):
+        try:
+            cached_df = pd.read_csv("synteesi_sp500_nordic.csv")
+            if 'Alue' in cached_df.columns and normalized_regions:
+                cached_df = cached_df[cached_df['Alue'].isin(normalized_regions)].reset_index(drop=True)
+            for col in STRING_DISPLAY_COLUMNS:
+                if col in cached_df.columns:
+                    cached_df[col] = cached_df[col].astype(str)
+            summary["used_csv_fallback"] = True
+            summary["total_analyzed"] = len(cached_df)
+            return cached_df, summary
+        except Exception:
+            pass
+
+    return build_scored_dataframe(all_records), summary
 
 # -------------------------------------------------------------
 # 4. YKSITYISKOHTAINEN TALOUSDATA JA AI-ANALYYSI
@@ -561,197 +818,336 @@ Laadi vastaus seuraavalla selkeällä rakenteella:
     return auto_text
 
 # -------------------------------------------------------------
-# 5. STREAMLIT KÄYTTÖLIITTYMÄ
+# 5. SUODATUS JA STREAMLIT KÄYTTÖLIITTYMÄ
 # -------------------------------------------------------------
 
-st.title("🎯 Laatuyhtiöt Alennuksessa")
-st.caption("Etsi tilapäisesti pudonneet laatuyhtiöt S&P 500:sta ja Pohjoismaista. Klikkaa osaketta nähdäksesi tekoäly-yhteenvedon ja talousluvut.")
+def apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, search_query=""):
+    """Suodattaa skannatun datan sivupalkin säätimillä ilman uutta Yahoo-hakua."""
+    df_filtered = df_raw.copy()
 
-# Sivupalkin asetukset & suodattimet
-with st.sidebar:
-    st.header("⚙️ Suodattimet")
+    # 0. Minimi Markkina-arvo
+    if 'Market Cap (M€/$)' in df_filtered.columns:
+        df_filtered = df_filtered[df_filtered['Market Cap (M€/$)'] >= min_mcap]
 
-    selected_markets = st.multiselect(
-        "Valitse markkinat:",
-        options=["USA (S&P 500)", "Suomi", "Ruotsi", "Tanska", "Norja"],
-        default=["USA (S&P 500)", "Suomi", "Ruotsi", "Tanska", "Norja"]
+    # 1. ATH Dippi
+    if 'ATH Dippi (%)' in df_filtered.columns:
+        df_filtered = df_filtered[df_filtered['ATH Dippi (%)'] <= min_drop_ath]
+
+    # 2. P/E 27
+    def filter_pe(val):
+        if val == "-":
+            return True
+        try:
+            return float(val) <= max_pe27
+        except Exception:
+            return True
+
+    if 'Fwd P/E 27' in df_filtered.columns:
+        df_filtered = df_filtered[df_filtered['Fwd P/E 27'].apply(filter_pe)]
+
+    # 3. ROE
+    def filter_roe(val):
+        if val == "-":
+            return False
+        try:
+            return float(val) >= min_roe
+        except Exception:
+            return False
+
+    if 'ROE (%)' in df_filtered.columns:
+        df_filtered = df_filtered[df_filtered['ROE (%)'].apply(filter_roe)]
+
+    # 4. Hakusuodatin
+    if search_query:
+        q = search_query.lower()
+        df_filtered = df_filtered[
+            df_filtered['Symboli'].astype(str).str.lower().str.contains(q, regex=False, na=False) |
+            df_filtered['Nimi'].astype(str).str.lower().str.contains(q, regex=False, na=False) |
+            df_filtered['Alue'].astype(str).str.lower().str.contains(q, regex=False, na=False)
+        ]
+
+    return df_filtered.reset_index(drop=True)
+
+
+def main():
+    # Määritellään sivun asetukset mobiiliystävällisiksi
+    st.set_page_config(
+        page_title="Laatuyhtiöt Alennuksessa",
+        page_icon="🎯",
+        layout="wide",
+        initial_sidebar_state="expanded"
     )
 
-    min_mcap = st.slider("Minimi Markkina-arvo (M€/$):", min_value=50, max_value=2000, value=150, step=50,
-                         help="Suodattaa kaikkein pienimmät mikroyhtiöt pois (Mid & Large Cap fokus).")
+    # Tyylittely
+    st.markdown("""
+    <style>
+        .metric-card {
+            background-color: #1e293b;
+            border-radius: 10px;
+            padding: 16px;
+            border: 1px solid #334155;
+        }
+        .stDataFrame {
+            border-radius: 10px;
+            overflow: hidden;
+        }
+        .ai-box {
+            background-color: #0f172a;
+            border: 1px solid #38bdf8;
+            border-radius: 12px;
+            padding: 20px;
+            margin-top: 15px;
+            margin-bottom: 25px;
+            color: #f8fafc;
+            line-height: 1.6;
+        }
+        .strength-card {
+            background-color: rgba(16, 185, 129, 0.12);
+            border-left: 4px solid #10b981;
+            padding: 14px;
+            border-radius: 8px;
+            margin-bottom: 12px;
+        }
+        .weakness-card {
+            background-color: rgba(239, 68, 68, 0.12);
+            border-left: 4px solid #ef4444;
+            padding: 14px;
+            border-radius: 8px;
+            margin-bottom: 12px;
+        }
+    </style>
+    """, unsafe_allow_html=True)
 
-    min_drop_ath = st.slider("Minimi ATH-dippi (%):", min_value=-80, max_value=0, value=-15, step=5)
-    max_pe27 = st.slider("Maksimi Fwd P/E 2027:", min_value=5.0, max_value=45.0, value=30.0, step=1.0)
-    min_roe = st.slider("Minimi ROE (%):", min_value=0.0, max_value=35.0, value=10.0, step=1.0)
+    st.title("🎯 Laatuyhtiöt Alennuksessa")
+    st.caption("Etsi tilapäisesti pudonneet laatuyhtiöt S&P 500:sta ja Pohjoismaista. Klikkaa osaketta nähdäksesi tekoäly-yhteenvedon ja talousluvut.")
 
-    st.divider()
-    st.subheader("🤖 Tekoälyasetukset")
-    gemini_key_input = st.text_input(
-        "Gemini API -avain (valinnainen):",
-        value=st.session_state.get("gemini_api_key", os.environ.get("GEMINI_API_KEY", "")),
-        type="password",
-        help="Voit hakea ilmaisen API-avaimen osoitteesta aistudio.google.com"
+    # Sivupalkin asetukset & suodattimet
+    with st.sidebar:
+        st.header("⚙️ Suodattimet")
+
+        selected_markets = st.multiselect(
+            "Valitse markkinat:",
+            options=["USA (S&P 500)", "Suomi", "Ruotsi", "Tanska", "Norja"],
+            default=["USA (S&P 500)", "Suomi", "Ruotsi", "Tanska", "Norja"]
+        )
+
+        min_mcap = st.slider(
+            "Minimi Markkina-arvo (M€/$):",
+            min_value=50,
+            max_value=2000,
+            value=150,
+            step=50,
+            help="Suodattaa kaikkein pienimmät mikroyhtiöt pois (Mid & Large Cap fokus)."
+        )
+
+        min_drop_ath = st.slider("Minimi ATH-dippi (%):", min_value=-80, max_value=0, value=-15, step=5)
+        max_pe27 = st.slider("Maksimi Fwd P/E 2027:", min_value=5.0, max_value=45.0, value=30.0, step=1.0)
+        min_roe = st.slider("Minimi ROE (%):", min_value=0.0, max_value=35.0, value=10.0, step=1.0)
+
+        st.divider()
+        st.subheader("🤖 Tekoälyasetukset")
+        gemini_key_input = st.text_input(
+            "Gemini API -avain (valinnainen):",
+            value=st.session_state.get("gemini_api_key", os.environ.get("GEMINI_API_KEY", "")),
+            type="password",
+            help="Voit hakea ilmaisen API-avaimen osoitteesta aistudio.google.com"
+        )
+        if gemini_key_input:
+            st.session_state["gemini_api_key"] = gemini_key_input
+
+        st.divider()
+        if st.button("🔄 Pakota päivitys (Tyhjennä välimuisti)", use_container_width=True):
+            st.cache_data.clear()
+            st.rerun()
+
+    if not selected_markets:
+        st.info("Valitse vähintään yksi markkina vasemman reunan sivupalkista.")
+        st.stop()
+
+    # Ladataan data (markkinakohtaisesti välimuistitettu; liukusäätimet eivät käynnistä uutta hakua)
+    with st.spinner("⚡ Haetaan ja analysoidaan pörssidatoja..."):
+        df_raw, scan_summary = run_cached_scan(selected_markets)
+
+    if df_raw.empty:
+        st.warning("Ei dataa saatavilla tai valituilta markkinoilta ei löytynyt kohteita.")
+        st.stop()
+
+    # Suodatetaan käyttäjän säätimien mukaan (ennen hakukenttää mittareita varten)
+    df_criteria = apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe)
+
+    # Mittaristokortit
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric(
+        "Skannatut yhtiöt",
+        f"{len(df_raw)} kpl",
+        delta=f"{scan_summary['total_targets']} kohteesta" if scan_summary["total_targets"] else None,
+        delta_color="off",
+        help="Onnistuneesti analysoidut yhtiöt valituilta markkinoilta ennen sivupalkin suodattimia."
     )
-    if gemini_key_input:
-        st.session_state["gemini_api_key"] = gemini_key_input
+    col2.metric("Kriteerit täyttävät", f"{len(df_criteria)} kpl")
+    if not df_criteria.empty:
+        top_stock = df_criteria.iloc[0]['Symboli']
+        avg_ath = round(df_criteria['ATH Dippi (%)'].mean(), 1)
+        col3.metric("Kärkiyhtiö", top_stock)
+        col4.metric("Keskidippi ATH:sta", f"{avg_ath} %")
+
+    # Läpinäkyvä diagnostiikka mahdollisista rajoituksista tai varalistoista
+    total_failed = scan_summary["total_rate_limited"] + scan_summary["total_errors"]
+    if scan_summary["used_csv_fallback"]:
+        st.warning(
+            "Live-haku palautti liian vähän tuloksia (esim. Yahoo Financen tilapäinen rajoitus). "
+            "Näytetään aiemmin tallennettu varadata (`synteesi_sp500_nordic.csv`)."
+        )
+    elif total_failed > 0 or scan_summary["used_fallback_list"]:
+        notices = []
+        if scan_summary["used_fallback_list"]:
+            notices.append("Osa markkinoista käytti suppeampaa varalistaa lähdelistan latausvirheen vuoksi.")
+        if total_failed > 0:
+            notices.append(
+                f"{total_failed} yhtiötä epäonnistui uudelleenyrityksistä huolimatta "
+                f"(rate limit: {scan_summary['total_rate_limited']}, muut virheet: {scan_summary['total_errors']})."
+            )
+        if scan_summary["uncached_markets"]:
+            notices.append(
+                f"Vajaita markkinoita ({', '.join(scan_summary['uncached_markets'])}) ei lukittu 6h välimuistiin."
+            )
+        st.warning(" ".join(notices))
+
+    if scan_summary["per_market"]:
+        with st.expander("📊 Skannauksen tila ja kattavuus markkinoittain", expanded=False):
+            status_rows = []
+            for s in scan_summary["per_market"]:
+                failed_m = s["rate_limited"] + s["errors"]
+                if s["used_fallback_list"]:
+                    state_lbl = "Varalista (ei välimuistissa)"
+                elif not s["cached"]:
+                    state_lbl = "Vajaa (ei välimuistissa)"
+                else:
+                    state_lbl = "OK (välimuistissa 6h)"
+                status_rows.append({
+                    "Markkina": s["region"],
+                    "Kohteita listalla": s["targets"],
+                    "Analysoitu": s["analyzed"],
+                    "Ei dataa / delistattu": s["no_data"],
+                    "Rate limit / virhe": failed_m,
+                    "Pelastettu uusintayrityksellä": s["recovered_on_retry"],
+                    "Tila": state_lbl,
+                })
+            st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
 
     st.divider()
-    if st.button("🔄 Pakota päivitys (Tyhjennä välimuisti)", use_container_width=True):
-        st.cache_data.clear()
-        st.rerun()
 
-# Ladataan data
-with st.spinner("⚡ Haetaan ja analysoidaan pörssidatoja..."):
-    df_raw = run_cached_scan(selected_markets, min_mcap_millions=min_mcap)
+    # Hakukenttä ja taulukko
+    st.subheader("📋 Pörssiseula – Valitse osake nähdäksesi AI-yhteenvedon ja talousluvut")
 
-if df_raw.empty:
-    st.warning("Ei dataa saatavilla tai valituilta markkinoilta ei löytynyt kohteita.")
-    st.stop()
+    search_query = st.text_input("🔍 Etsi osaketta nimellä, symbolilla tai maalla:", placeholder="Esim. Novo, Adobe, Suomi...")
+    df_filtered = apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, search_query=search_query)
 
-# Suodatetaan käyttäjän säätimien mukaan
-df_filtered = df_raw.copy()
+    # Interaktiivinen taulukko rivivalinnalla
+    event = st.dataframe(
+        df_filtered,
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        column_config={
+            "Symboli": st.column_config.TextColumn("Symboli", width="small"),
+            "Synteesi (0-100)": st.column_config.ProgressColumn("Synteesi 🏆", min_value=0, max_value=100, format="%.1f"),
+            "ATH Dippi (%)": st.column_config.NumberColumn("ATH Dippi 🔻", format="%.1f %%"),
+            "52v Dippi (%)": st.column_config.NumberColumn("52v Dippi", format="%.1f %%"),
+            "Omistajille TTM (%)": st.column_config.NumberColumn("Omistajille 🎁", format="%.2f %%"),
+            "Fwd P/E 27": st.column_config.TextColumn("P/E 27 ⚡"),
+            "Fwd P/E 28": st.column_config.TextColumn("P/E 28 🔮"),
+            "ROE (%)": st.column_config.TextColumn("ROE ⭐"),
+        }
+    )
 
-# 1. ATH Dippi
-df_filtered = df_filtered[df_filtered['ATH Dippi (%)'] <= min_drop_ath]
+    # Tarkistetaan valittu osake (taulukosta klikkaamalla tai valintalaatikosta)
+    clicked_ticker = None
+    if event and event.selection and event.selection.rows:
+        selected_idx = event.selection.rows[0]
+        if selected_idx < len(df_filtered):
+            clicked_ticker = df_filtered.iloc[selected_idx]['Symboli']
 
-# 2. P/E 27
-def filter_pe(val):
-    if val == "-": return True
-    try: return float(val) <= max_pe27
-    except: return True
-df_filtered = df_filtered[df_filtered['Fwd P/E 27'].apply(filter_pe)]
+    # Valintapalkki puhelimelle ja tietokoneelle
+    ticker_list = ["(Valitse taulukosta tai valitse tästä valikosta)"] + df_filtered['Symboli'].tolist()
+    current_idx = ticker_list.index(clicked_ticker) if clicked_ticker in ticker_list else 0
 
-# 3. ROE
-def filter_roe(val):
-    if val == "-": return False
-    try: return float(val) >= min_roe
-    except: return False
-df_filtered = df_filtered[df_filtered['ROE (%)'].apply(filter_roe)]
+    selected_ticker = st.selectbox(
+        "🔎 Valitse osake tarkasteluun & AI-analyysiin:",
+        options=ticker_list,
+        index=current_idx
+    )
 
-# Mittaristokortit
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Skannatut yhtiöt", f"{len(df_raw)} kpl")
-col2.metric("Kriteerit täyttävät", f"{len(df_filtered)} kpl")
-if not df_filtered.empty:
-    top_stock = df_filtered.iloc[0]['Symboli']
-    avg_ath = round(df_filtered['ATH Dippi (%)'].mean(), 1)
-    col3.metric("Kärkiyhtiö", top_stock)
-    col4.metric("Keskidippi ATH:sta", f"{avg_ath} %")
+    if selected_ticker == "(Valitse taulukosta tai valitse tästä valikosta)":
+        selected_ticker = clicked_ticker
 
-st.divider()
+    # -------------------------------------------------------------
+    # 6. YHTIÖKOHTAINEN AI-SYVÄANALYYSI JA ENNUSTEET
+    # -------------------------------------------------------------
 
-# Hakukenttä ja taulukko
-st.subheader("📋 Pörssiseula – Valitse osake nähdäksesi AI-yhteenvedon ja talousluvut")
+    if selected_ticker and selected_ticker != "(Valitse taulukosta tai valitse tästä valikosta)":
+        st.divider()
 
-search_query = st.text_input("🔍 Etsi osaketta nimellä, symbolilla tai maalla:", placeholder="Esim. Novo, Adobe, Suomi...")
-if search_query:
-    q = search_query.lower()
-    df_filtered = df_filtered[
-        df_filtered['Symboli'].str.lower().str.contains(q) |
-        df_filtered['Nimi'].str.lower().str.contains(q) |
-        df_filtered['Alue'].str.lower().str.contains(q)
-    ]
+        # Etsitään valitun osakkeen rivitiedot taulukosta
+        selected_row = df_filtered[df_filtered['Symboli'] == selected_ticker].iloc[0] if not df_filtered[df_filtered['Symboli'] == selected_ticker].empty else None
 
-# Interaktiivinen taulukko rivivalinnalla
-event = st.dataframe(
-    df_filtered,
-    use_container_width=True,
-    hide_index=True,
-    on_select="rerun",
-    selection_mode="single-row",
-    column_config={
-        "Symboli": st.column_config.TextColumn("Symboli", width="small"),
-        "Synteesi (0-100)": st.column_config.ProgressColumn("Synteesi 🏆", min_value=0, max_value=100, format="%.1f"),
-        "ATH Dippi (%)": st.column_config.NumberColumn("ATH Dippi 🔻", format="%.1f %%"),
-        "52v Dippi (%)": st.column_config.NumberColumn("52v Dippi", format="%.1f %%"),
-        "Omistajille TTM (%)": st.column_config.NumberColumn("Omistajille 🎁", format="%.2f %%"),
-        "Fwd P/E 27": st.column_config.TextColumn("P/E 27 ⚡"),
-        "Fwd P/E 28": st.column_config.TextColumn("P/E 28 🔮"),
-        "ROE (%)": st.column_config.TextColumn("ROE ⭐"),
-    }
-)
+        st.markdown(f"## 🤖 AI-Yhteenveto & Talousanalyysi: **{selected_ticker}** ({selected_row['Nimi'] if selected_row is not None else ''})")
 
-# Tarkistetaan valittu osake (taulukosta klikkaamalla tai valintalaatikosta)
-clicked_ticker = None
-if event and event.selection and event.selection.rows:
-    selected_idx = event.selection.rows[0]
-    if selected_idx < len(df_filtered):
-        clicked_ticker = df_filtered.iloc[selected_idx]['Symboli']
+        with st.spinner(f"Haetaan yhtiön {selected_ticker} 3v toteutuneet talousluvut ja 2v konsensusennusteet..."):
+            deep_data = get_company_deep_dive(selected_ticker, fallback_row=selected_row)
 
-# Valintapalkki puhelimelle ja tietokoneelle
-ticker_list = ["(Valitse taulukosta tai valitse tästä valikosta)"] + df_filtered['Symboli'].tolist()
-current_idx = ticker_list.index(clicked_ticker) if clicked_ticker in ticker_list else 0
+        if not deep_data:
+            st.error(f"Yhtiön {selected_ticker} tarkempia tietoja ei voitu noutaa.")
+        else:
+            # Päämittarit kortteina
+            mcol1, mcol2, mcol3, mcol4, mcol5 = st.columns(5)
+            mcol1.metric("Nykykurssi", f"{deep_data['price']} {deep_data['currency']}")
+            mcol2.metric("Fwd P/E 27", str(deep_data['fwd_pe']))
+            mcol3.metric("Fwd P/E 28", str(deep_data['fwd_pe28']))
+            mcol4.metric("ROE", f"{round(deep_data['roe']*100, 1)} %" if deep_data['roe'] else "-")
+            mcol5.metric("Omistajapalautus", f"{deep_data['total_yield']} %")
 
-selected_ticker = st.selectbox(
-    "🔎 Valitse osake tarkasteluun & AI-analyysiin:",
-    options=ticker_list,
-    index=current_idx
-)
+            # Välilehdet: 1. AI-Yhteenveto | 2. 3v Taloushistoria | 3. 2v Ennusteet
+            tab1, tab2, tab3 = st.tabs(["💡 AI-Analyysi (Vahvuudet & Heikkoudet)", "📊 3v Talousluvut (Toteutuneet)", "🔮 2v Ennusteet (Konsensus)"])
 
-if selected_ticker == "(Valitse taulukosta tai valitse tästä valikosta)":
-    selected_ticker = clicked_ticker
+            with tab1:
+                active_api_key = st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
+                try:
+                    active_api_key = active_api_key or st.secrets.get("GEMINI_API_KEY", "")
+                except Exception:
+                    pass
 
-# -------------------------------------------------------------
-# 6. YHTIÖKOHTAINEN AI-SYVÄANALYYSI JA ENNUSTEET
-# -------------------------------------------------------------
+                analysis_text = generate_gemini_analysis(deep_data, api_key=active_api_key)
+                st.markdown(f"<div class='ai-box'>{analysis_text}</div>", unsafe_allow_html=True)
 
-if selected_ticker and selected_ticker != "(Valitse taulukosta tai valitse tästä valikosta)":
+            with tab2:
+                st.markdown("#### 📈 Toteutuneet keskeiset talousluvut (viimeiset 3 vuotta)")
+                if not deep_data['df_hist'].empty:
+                    st.dataframe(deep_data['df_hist'], use_container_width=True, hide_index=True)
+                else:
+                    st.info(f"Tarkkaa 3v tilinpäätöstaulukkoa ei saatu noudettua juuri nyt, mutta yhtiön ROE on {round(deep_data['roe']*100, 1) if deep_data['roe'] else '-'} % ja velkaisuus {deep_data['debt_to_equity']} %.")
+
+            with tab3:
+                st.markdown("#### 🎯 Analyytikoiden konsensusennusteet (seuraavat 2 vuotta)")
+                if not deep_data['df_est'].empty:
+                    st.dataframe(deep_data['df_est'], use_container_width=True, hide_index=True)
+                else:
+                    st.info(f"Yhtiön Fwd P/E 2027 ennuste on {deep_data['fwd_pe']} ja Fwd P/E 2028 on {deep_data['fwd_pe28']}.")
+
     st.divider()
-    
-    # Etsitään valitun osakkeen rivitiedot taulukosta
-    selected_row = df_filtered[df_filtered['Symboli'] == selected_ticker].iloc[0] if not df_filtered[df_filtered['Symboli'] == selected_ticker].empty else None
-    
-    st.markdown(f"## 🤖 AI-Yhteenveto & Talousanalyysi: **{selected_ticker}** ({selected_row['Nimi'] if selected_row is not None else ''})")
 
-    with st.spinner(f"Haetaan yhtiön {selected_ticker} 3v toteutuneet talousluvut ja 2v konsensusennusteet..."):
-        deep_data = get_company_deep_dive(selected_ticker, fallback_row=selected_row)
+    # Lataus CSV:ksi
+    csv = df_filtered.to_csv(index=False).encode('utf-8-sig')
+    st.download_button(
+        label="📥 Lataa seulan tulokset Excel/CSV-tiedostona",
+        data=csv,
+        file_name=f"laatuyhtiot_{datetime.now().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
 
-    if not deep_data:
-        st.error(f"Yhtiön {selected_ticker} tarkempia tietoja ei voitu noutaa.")
-    else:
-        # Päämittarit kortteina
-        mcol1, mcol2, mcol3, mcol4, mcol5 = st.columns(5)
-        mcol1.metric("Nykykurssi", f"{deep_data['price']} {deep_data['currency']}")
-        mcol2.metric("Fwd P/E 27", str(deep_data['fwd_pe']))
-        mcol3.metric("Fwd P/E 28", str(deep_data['fwd_pe28']))
-        mcol4.metric("ROE", f"{round(deep_data['roe']*100, 1)} %" if deep_data['roe'] else "-")
-        mcol5.metric("Omistajapalautus", f"{deep_data['total_yield']} %")
 
-        # Välilehdet: 1. AI-Yhteenveto | 2. 3v Taloushistoria | 3. 2v Ennusteet
-        tab1, tab2, tab3 = st.tabs(["💡 AI-Analyysi (Vahvuudet & Heikkoudet)", "📊 3v Talousluvut (Toteutuneet)", "🔮 2v Ennusteet (Konsensus)"])
+if __name__ == "__main__":
+    main()
 
-        with tab1:
-            active_api_key = st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
-            try:
-                active_api_key = active_api_key or st.secrets.get("GEMINI_API_KEY", "")
-            except Exception:
-                pass
-
-            analysis_text = generate_gemini_analysis(deep_data, api_key=active_api_key)
-            st.markdown(f"<div class='ai-box'>{analysis_text}</div>", unsafe_allow_html=True)
-
-        with tab2:
-            st.markdown("#### 📈 Toteutuneet keskeiset talousluvut (viimeiset 3 vuotta)")
-            if not deep_data['df_hist'].empty:
-                st.dataframe(deep_data['df_hist'], use_container_width=True, hide_index=True)
-            else:
-                st.info(f"Tarkkaa 3v tilinpäätöstaulukkoa ei saatu noudettua juuri nyt, mutta yhtiön ROE on {round(deep_data['roe']*100, 1) if deep_data['roe'] else '-'} % ja velkaisuus {deep_data['debt_to_equity']} %.")
-
-        with tab3:
-            st.markdown("#### 🎯 Analyytikoiden konsensusennusteet (seuraavat 2 vuotta)")
-            if not deep_data['df_est'].empty:
-                st.dataframe(deep_data['df_est'], use_container_width=True, hide_index=True)
-            else:
-                st.info(f"Yhtiön Fwd P/E 2027 ennuste on {deep_data['fwd_pe']} ja Fwd P/E 2028 on {deep_data['fwd_pe28']}.")
-
-st.divider()
-
-# Lataus CSV:ksi
-csv = df_filtered.to_csv(index=False).encode('utf-8-sig')
-st.download_button(
-    label="📥 Lataa seulan tulokset Excel/CSV-tiedostona",
-    data=csv,
-    file_name=f"laatuyhtiot_{datetime.now().strftime('%Y%m%d')}.csv",
-    mime="text/csv",
-    use_container_width=True
-)
