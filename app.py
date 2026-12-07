@@ -28,7 +28,10 @@ RETRY_COOLDOWN_SECONDS = 2.5
 ATH_BATCH_CHUNK_SIZE = 100
 MAX_CACHEABLE_FAILURE_RATIO = 0.10
 
-STRING_DISPLAY_COLUMNS = ['Fwd P/E 27', 'Fwd P/E 28', 'ROE (%)', 'Liikevoitto-%', 'Velka/OmaP (%)']
+STRING_DISPLAY_COLUMNS = [
+    'Sektori', 'Fwd P/E 27', 'Fwd P/E 28', 'EV/EBIT', 'FCF Yield (%)',
+    'FCF-katettu', 'Nettovelka/EBITDA', 'ROE (%)', 'Liikevoitto-%', 'Velka/OmaP (%)'
+]
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -327,8 +330,9 @@ def analyze_ticker(sym, region, ath_map=None):
         if pe27 is None and i.get('forwardPE'):
             pe27 = round(i.get('forwardPE'), 1)
 
-        # Omistajapalautus TTM (Osingot + Omien osakkeiden ostot)
+        # Omistajapalautus TTM (Osingot + Omien osakkeiden ostot) + Vapaa kassavirta (FCF)
         div_y, bb_y, tot_yield = 0.0, 0.0, 0.0
+        fcf_raw = i.get('freeCashflow')
         if market_cap and market_cap > 0:
             try:
                 cf = t.cashflow
@@ -350,29 +354,94 @@ def analyze_ticker(sym, region, ath_map=None):
                     div_y = round((dp / market_cap) * 100, 2)
                     bb_y = round((bp / market_cap) * 100, 2)
                     tot_yield = round(div_y + bb_y, 2)
+
+                    if fcf_raw is None:
+                        if 'Free Cash Flow' in cf.index:
+                            v = cf.loc['Free Cash Flow'].dropna()
+                            if not v.empty:
+                                fcf_raw = float(v.iloc[0])
+                        elif 'Operating Cash Flow' in cf.index and 'Capital Expenditure' in cf.index:
+                            ocf_v = cf.loc['Operating Cash Flow'].dropna()
+                            capex_v = cf.loc['Capital Expenditure'].dropna()
+                            if not ocf_v.empty and not capex_v.empty:
+                                fcf_raw = float(ocf_v.iloc[0]) - abs(float(capex_v.iloc[0]))
             except Exception:
                 pass
 
+        # FCF Yield (%) ja kassavirtasuoja (kattaako FCF osingot + buybackit)
+        fcf_yield = None
+        if fcf_raw is not None and market_cap and market_cap > 0:
+            try:
+                fcf_f = float(fcf_raw)
+                if math.isfinite(fcf_f):
+                    fcf_yield = round((fcf_f / market_cap) * 100, 2)
+            except Exception:
+                fcf_yield = None
+
+        if fcf_yield is None:
+            fcf_covered = "-"
+        elif fcf_yield <= 0:
+            fcf_covered = "❌"
+        elif fcf_yield >= tot_yield:
+            fcf_covered = "✅"
+        else:
+            fcf_covered = "⚠️"
+
+        # EV/EBIT (taseen velat ja kassa huomioiva arvostuskerroin)
+        ev_ebit = None
+        ev = i.get('enterpriseValue')
+        total_rev = i.get('totalRevenue')
+        if ev and ev > 0 and total_rev and total_rev > 0 and op_margin is not None and op_margin > 0:
+            try:
+                ebit_est = float(total_rev) * float(op_margin)
+                if ebit_est > 0:
+                    val = float(ev) / ebit_est
+                    if math.isfinite(val) and val > 0:
+                        ev_ebit = round(val, 1)
+            except Exception:
+                ev_ebit = None
+
+        # Nettovelka / EBITDA (negatiivinen = nettokassainen yhtiö)
+        net_debt_ebitda = None
+        total_debt = i.get('totalDebt')
+        total_cash = i.get('totalCash')
+        ebitda = i.get('ebitda')
+        if total_debt is not None and total_cash is not None and ebitda and ebitda > 0:
+            try:
+                nd_val = (float(total_debt) - float(total_cash)) / float(ebitda)
+                if math.isfinite(nd_val):
+                    net_debt_ebitda = round(nd_val, 2)
+            except Exception:
+                net_debt_ebitda = None
+
         name = i.get('shortName') or i.get('longName') or sym
         currency = i.get('currency', '')
+        sector = i.get('sector') or "Ei tiedossa"
 
         return {
             "Symboli": sym,
             "Nimi": name.strip()[:24],
             "Alue": region,
+            "Sektori": sector,
             "Hinta": f"{round(price, 2)} {currency}",
             "Market Cap (M€/$)": round(market_cap / 1_000_000, 0) if market_cap else 0,
             "ATH Dippi (%)": d_ath,
             "52v Dippi (%)": d52,
             "Fwd P/E 27": str(pe27) if pe27 else "-",
             "Fwd P/E 28": str(pe28) if pe28 else "-",
+            "EV/EBIT": str(ev_ebit) if ev_ebit is not None else "-",
+            "FCF Yield (%)": str(fcf_yield) if fcf_yield is not None else "-",
+            "FCF-katettu": fcf_covered,
             "Osinko TTM (%)": div_y,
             "Buyback TTM (%)": bb_y,
             "Omistajille TTM (%)": tot_yield,
             "ROE (%)": str(roe_val) if roe_val is not None else "-",
             "Liikevoitto-%": str(op_margin_val) if op_margin_val is not None else "-",
+            "Nettovelka/EBITDA": str(net_debt_ebitda) if net_debt_ebitda is not None else "-",
             "Velka/OmaP (%)": str(round(debt_eq, 1)) if debt_eq is not None else "-",
             "_pe27": pe27,
+            "_ev_ebit": ev_ebit,
+            "_fcf_yield": fcf_yield,
             "_roe": roe_val,
             "_yield": tot_yield,
             "_mcap": market_cap or 0
@@ -493,26 +562,62 @@ def scan_single_market(region):
 
 
 def build_scored_dataframe(records):
-    """Laskee synteesipisteet (33.3% Fwd P/E 27 + 33.3% ROE + 33.3% Omistajapalautus) ja muotoilee taulukon."""
+    """Laskee 4-pilarin synteesipisteet (25% Arvostus P/E & EV/EBIT + 25% ROE + 25% FCF Yield + 25% FCF-katettu palautus)."""
     if not records:
         return pd.DataFrame()
 
     df = pd.DataFrame(records)
 
-    def pe_to_score(v):
+    def inverse_multiple_score(v, max_valid=80.0):
         try:
             val = float(v)
-            return 1.0 / val if 0 < val < 80 else 0.0
+            return 1.0 / val if 0 < val < max_valid else 0.0
         except Exception:
             return 0.0
 
-    df['_pe_s'] = df['_pe27'].apply(pe_to_score).rank(pct=True) * 100
-    df['_roe_s'] = df['_roe'].apply(lambda v: max(float(v), 0) if pd.notna(v) and v != '-' else 0).rank(pct=True) * 100
-    df['_yd_s'] = df['_yield'].apply(lambda v: max(float(v), 0) if pd.notna(v) and v != '-' else 0).rank(pct=True) * 100
+    # 1. Arvostuspilari: Fwd P/E 27 + EV/EBIT (jos molemmat saatavilla, keskiarvo; muuten saatavilla oleva)
+    pe_series = df['_pe27'] if '_pe27' in df.columns else pd.Series([None] * len(df))
+    pe_rank = pe_series.apply(lambda v: inverse_multiple_score(v, 80.0)).rank(pct=True) * 100
 
-    df['Synteesi (0-100)'] = (0.3333 * df['_pe_s'] + 0.3333 * df['_roe_s'] + 0.3334 * df['_yd_s']).round(1)
+    if '_ev_ebit' in df.columns and df['_ev_ebit'].notna().any():
+        ev_series = df['_ev_ebit']
+        ev_rank = ev_series.apply(lambda v: inverse_multiple_score(v, 80.0)).rank(pct=True) * 100
+        has_ev = ev_series.apply(lambda v: pd.notna(v) and v != '-' and float(v) > 0 if _is_number(v) else False)
+        df['_val_s'] = pe_rank.where(~has_ev, 0.5 * pe_rank + 0.5 * ev_rank)
+    else:
+        df['_val_s'] = pe_rank
 
-    drop_cols = [c for c in ['_pe27', '_roe', '_yield', '_mcap', '_pe_s', '_roe_s', '_yd_s'] if c in df.columns]
+    # 2. Laatupilari: ROE
+    roe_series = df['_roe'] if '_roe' in df.columns else pd.Series([None] * len(df))
+    df['_roe_s'] = roe_series.apply(lambda v: max(float(v), 0.0) if _is_number(v) else 0.0).rank(pct=True) * 100
+
+    # 3. Kassavirtapilari: FCF Yield (rahoitussektorin puuttuvat FCF-arvot saavat neutraalin 50p tason; negatiivinen FCF = 0)
+    if '_fcf_yield' in df.columns and df['_fcf_yield'].notna().any():
+        fcf_raw_vals = df['_fcf_yield'].apply(lambda v: max(float(v), 0.0) if _is_number(v) else float('nan'))
+        fcf_ranked = fcf_raw_vals.rank(pct=True) * 100
+        df['_fcf_s'] = fcf_ranked.fillna(50.0)
+    else:
+        df['_fcf_s'] = 50.0
+
+    # 4. Omistajapalautuspilari: Osinko + Buyback TTM, rajattuna todelliseen FCF:ään (rankaisee velkaraha-osingoista)
+    def effective_yield(row):
+        y = float(row['_yield']) if _is_number(row.get('_yield')) else 0.0
+        y = max(y, 0.0)
+        fcf_y = row.get('_fcf_yield')
+        if _is_number(fcf_y):
+            return min(y, max(float(fcf_y), 0.0))
+        return y
+
+    df['_yd_s'] = df.apply(effective_yield, axis=1).rank(pct=True) * 100
+
+    df['Synteesi (0-100)'] = (
+        0.25 * df['_val_s'] + 0.25 * df['_roe_s'] + 0.25 * df['_fcf_s'] + 0.25 * df['_yd_s']
+    ).round(1)
+
+    drop_cols = [
+        c for c in ['_pe27', '_ev_ebit', '_fcf_yield', '_roe', '_yield', '_mcap', '_val_s', '_roe_s', '_fcf_s', '_yd_s']
+        if c in df.columns
+    ]
     df = df.drop(columns=drop_cols).sort_values(by=["Synteesi (0-100)", "Symboli"], ascending=[False, True]).reset_index(drop=True)
 
     # Varmistetaan että kaikki tekstisarakkeet ovat puhtaita stringejä PyArrow-virheiden estämiseksi
@@ -521,6 +626,16 @@ def build_scored_dataframe(records):
             df[col] = df[col].astype(str)
 
     return df
+
+
+def _is_number(v):
+    """Tarkistaa onko arvo kelvollinen äärellinen luku."""
+    if v is None or v == '-':
+        return False
+    try:
+        return math.isfinite(float(v))
+    except Exception:
+        return False
 
 
 def run_cached_scan(selected_regions):
@@ -573,13 +688,170 @@ def run_cached_scan(selected_regions):
 # 4. YKSITYISKOHTAINEN TALOUSDATA JA AI-ANALYYSI
 # -------------------------------------------------------------
 
+def _parse_yahoo_news(raw_news, limit=6):
+    """Jäsentää yfinance t.news -uutiset yhtenäiseen muotoon (tukee uutta ja vanhaa rakennetta)."""
+    if not raw_news:
+        return []
+
+    parsed = []
+    for item in raw_news:
+        if not isinstance(item, dict):
+            continue
+        content = item.get('content') if isinstance(item.get('content'), dict) else item
+        title = (content.get('title') or '').strip()
+        if not title:
+            continue
+
+        # Julkaisupäivä
+        date_str = ""
+        pub_date = content.get('pubDate') or content.get('displayTime')
+        if isinstance(pub_date, str) and len(pub_date) >= 10:
+            date_str = pub_date[:10]
+        elif isinstance(item.get('providerPublishTime'), (int, float)):
+            try:
+                date_str = datetime.fromtimestamp(item['providerPublishTime']).strftime('%Y-%m-%d')
+            except Exception:
+                date_str = ""
+
+        # Julkaisija
+        provider = content.get('provider')
+        if isinstance(provider, dict):
+            publisher = (provider.get('displayName') or '').strip()
+        else:
+            publisher = str(content.get('publisher') or '').strip()
+
+        # URL
+        url = ""
+        for url_key in ('canonicalUrl', 'clickThroughUrl'):
+            u_obj = content.get(url_key)
+            if isinstance(u_obj, dict) and u_obj.get('url'):
+                url = str(u_obj['url']).strip()
+                break
+        if not url and content.get('link'):
+            url = str(content['link']).strip()
+
+        summary = (content.get('summary') or content.get('description') or '').strip()
+        if len(summary) > 220:
+            summary = summary[:217].rstrip() + "..."
+
+        parsed.append({
+            "date": date_str or "-",
+            "title": title,
+            "publisher": publisher or "Yahoo Finance",
+            "summary": summary,
+            "url": url,
+        })
+        if len(parsed) >= limit:
+            break
+
+    return parsed
+
+
+def _parse_eps_revisions_and_trend(eps_trend_df, eps_rev_df):
+    """Jäsentää 30–90 pv EPS-ennustetrendin ja analyytikkorevisiot (0y ja +1y)."""
+    rows = []
+    signals = []
+    periods = [('0y', 'Kuluva vuosi (0y)'), ('+1y', 'Seuraava vuosi (+1y)')]
+
+    for p, label in periods:
+        cur = d30 = d90 = None
+        chg_30 = chg_90 = None
+        up_30 = down_30 = up_7 = down_7 = None
+
+        if eps_trend_df is not None and not eps_trend_df.empty and p in eps_trend_df.index:
+            cur = eps_trend_df.loc[p, 'current'] if 'current' in eps_trend_df.columns else None
+            d30 = eps_trend_df.loc[p, '30daysAgo'] if '30daysAgo' in eps_trend_df.columns else None
+            d90 = eps_trend_df.loc[p, '90daysAgo'] if '90daysAgo' in eps_trend_df.columns else None
+            if _is_number(cur) and _is_number(d30) and abs(float(d30)) > 1e-6:
+                chg_30 = round(((float(cur) - float(d30)) / abs(float(d30))) * 100, 1)
+            if _is_number(cur) and _is_number(d90) and abs(float(d90)) > 1e-6:
+                chg_90 = round(((float(cur) - float(d90)) / abs(float(d90))) * 100, 1)
+
+        if eps_rev_df is not None and not eps_rev_df.empty and p in eps_rev_df.index:
+            for col_name, target in (
+                ('upLast7days', 'up_7'),
+                ('upLast30days', 'up_30'),
+                ('downLast7days', 'down_7'),
+                ('downLast30days', 'down_30'),
+            ):
+                if col_name in eps_rev_df.columns and _is_number(eps_rev_df.loc[p, col_name]):
+                    val = int(float(eps_rev_df.loc[p, col_name]))
+                    if target == 'up_7':
+                        up_7 = val
+                    elif target == 'up_30':
+                        up_30 = val
+                    elif target == 'down_7':
+                        down_7 = val
+                    elif target == 'down_30':
+                        down_30 = val
+
+        if cur is None and up_30 is None and down_30 is None:
+            continue
+
+        # Määritetään selkeä trendisignaali
+        score = 0
+        if chg_90 is not None:
+            if chg_90 >= 2.0:
+                score += 1
+            elif chg_90 <= -2.0:
+                score -= 1
+        if chg_30 is not None:
+            if chg_30 >= 1.0:
+                score += 1
+            elif chg_30 <= -1.0:
+                score -= 1
+        if up_30 is not None or down_30 is not None:
+            net_rev = (up_30 or 0) - (down_30 or 0)
+            if net_rev > 0:
+                score += 1
+            elif net_rev < 0:
+                score -= 1
+
+        if score > 0:
+            trend_lbl = "🟢 Nousussa"
+            signals.append(1)
+        elif score < 0:
+            trend_lbl = "🔴 Laskussa"
+            signals.append(-1)
+        else:
+            trend_lbl = "⚪ Neutraali"
+            signals.append(0)
+
+        rows.append({
+            "Jakso": label,
+            "EPS nyt": f"{float(cur):.2f}" if _is_number(cur) else "-",
+            "30 pv muutos": f"{chg_30:+.1f} %" if chg_30 is not None else "-",
+            "90 pv muutos": f"{chg_90:+.1f} %" if chg_90 is not None else "-",
+            "Nostot / Laskut (30 pv)": f"{up_30 if up_30 is not None else '-'} / {down_30 if down_30 is not None else '-'}",
+            "Nostot / Laskut (7 pv)": f"{up_7 if up_7 is not None else '-'} / {down_7 if down_7 is not None else '-'}",
+            "Suunta": trend_lbl,
+        })
+
+    df_rev = pd.DataFrame(rows)
+    if not signals:
+        summary_signal = "Ei ennusterevisiodataa"
+    elif sum(signals) > 0:
+        summary_signal = "🟢 Ennusteet nousutrendissä"
+    elif sum(signals) < 0:
+        summary_signal = "🔴 Ennusteet laskutrendissä"
+    else:
+        summary_signal = "⚪ Ennusteet neutraalit"
+
+    return df_rev, summary_signal
+
+
 @st.cache_data(ttl=7200, show_spinner=False)
 def get_company_deep_dive(symbol, fallback_row=None):
-    """Hakee 3 vuoden historiatiedot, 2 vuoden ennusteet ja yhtiön profiilin."""
+    """Hakee 3 vuoden historiatiedot, 2 vuoden ennusteet, EPS-revisiot, tuoreet uutiset ja profiilin."""
+    def _fb(col, default="-"):
+        if fallback_row is not None and col in fallback_row:
+            return fallback_row[col]
+        return default
+
     try:
         t = yf.Ticker(symbol)
         info = t.info or {}
-        
+
         # Historiatiedot (3 viimeistä tilikautta)
         hist_data = []
         try:
@@ -593,10 +865,10 @@ def get_company_deep_dive(symbol, fallback_row=None):
                     op_inc = inc.loc['Operating Income', c] if 'Operating Income' in inc.index else None
                     net_inc = inc.loc['Net Income Common Stockholders', c] if 'Net Income Common Stockholders' in inc.index else (inc.loc['Net Income', c] if 'Net Income' in inc.index else None)
                     eps = inc.loc['Diluted EPS', c] if 'Diluted EPS' in inc.index else None
-                    
+
                     op_m = f"{round((op_inc / rev) * 100, 1)} %" if (rev and op_inc and rev > 0) else "-"
                     net_m = f"{round((net_inc / rev) * 100, 1)} %" if (rev and net_inc and rev > 0) else "-"
-                    
+
                     hist_data.append({
                         "Vuosi": year_str,
                         "Liikevaihto (M)": f"{round(rev / 1_000_000, 1):,}" if rev else "-",
@@ -608,9 +880,9 @@ def get_company_deep_dive(symbol, fallback_row=None):
                     })
         except Exception:
             pass
-            
+
         df_hist = pd.DataFrame(hist_data)
-        
+
         # Ennusteet (seuraavat 2 vuotta)
         est_data = []
         try:
@@ -618,7 +890,7 @@ def get_company_deep_dive(symbol, fallback_row=None):
             re = t.revenue_estimate
             periods = ['0y', '+1y']
             period_labels = ["Kuluva vuosi (Ennuste)", "Seuraava vuosi (+2v Ennuste)"]
-            
+
             for p, label in zip(periods, period_labels):
                 row = {"Jakso": label}
                 if re is not None and not re.empty and p in re.index:
@@ -629,7 +901,7 @@ def get_company_deep_dive(symbol, fallback_row=None):
                 else:
                     row["Liikevaihtoennuste (M)"] = "-"
                     row["Liikevaihdon kasvu"] = "-"
-                    
+
                 if ee is not None and not ee.empty and p in ee.index:
                     e_avg = ee.loc[p, 'avg'] if 'avg' in ee.columns else None
                     e_growth = ee.loc[p, 'growth'] if 'growth' in ee.columns else None
@@ -638,65 +910,96 @@ def get_company_deep_dive(symbol, fallback_row=None):
                 else:
                     row["EPS-ennuste"] = "-"
                     row["EPS:n kasvu"] = "-"
-                    
+
                 est_data.append(row)
         except Exception:
             pass
-            
+
         df_est = pd.DataFrame(est_data)
-        
+
+        # Tulosennusteiden trendi & revisiot (30–90 pv)
+        try:
+            eps_trend = t.eps_trend
+        except Exception:
+            eps_trend = None
+        try:
+            eps_revisions = t.eps_revisions
+        except Exception:
+            eps_revisions = None
+        df_revisions, revision_signal = _parse_eps_revisions_and_trend(eps_trend, eps_revisions)
+
+        # Tuoreet uutiset (miksi osake on liikkunut)
+        try:
+            news_items = _parse_yahoo_news(t.news, limit=6)
+        except Exception:
+            news_items = []
+
         # Luodaan fallback-arvot jos info-kutsu on vajaa
-        name = info.get('longName') or info.get('shortName') or (fallback_row['Nimi'] if fallback_row is not None else symbol)
-        price = info.get('currentPrice') or info.get('regularMarketPrice') or (fallback_row['Hinta'] if fallback_row is not None else "-")
+        name = info.get('longName') or info.get('shortName') or _fb('Nimi', symbol)
+        price = info.get('currentPrice') or info.get('regularMarketPrice') or _fb('Hinta', "-")
         currency = info.get('currency', '')
-        
+
         return {
             "symbol": symbol,
             "name": name,
-            "sector": info.get('sector', 'Toimiala ei saatavilla'),
+            "sector": info.get('sector') or _fb('Sektori', 'Toimiala ei saatavilla'),
             "industry": info.get('industry', 'Sektori ei saatavilla'),
             "summary": info.get('longBusinessSummary') or 'Yhtiö on pörssinoteerattu laatuyhtiö.',
             "price": price,
             "currency": currency,
-            "market_cap": info.get('marketCap') or (fallback_row['Market Cap (M€/$)'] if fallback_row is not None else "-"),
+            "market_cap": info.get('marketCap') or _fb('Market Cap (M€/$)', "-"),
             "pe": info.get('trailingPE') or "-",
-            "fwd_pe": info.get('forwardPE') or (fallback_row['Fwd P/E 27'] if fallback_row is not None else "-"),
-            "fwd_pe28": fallback_row['Fwd P/E 28'] if fallback_row is not None else "-",
+            "fwd_pe": info.get('forwardPE') or _fb('Fwd P/E 27', "-"),
+            "fwd_pe28": _fb('Fwd P/E 28', "-"),
+            "ev_ebit": _fb('EV/EBIT', "-"),
+            "fcf_yield": _fb('FCF Yield (%)', "-"),
+            "fcf_covered": _fb('FCF-katettu', "-"),
+            "net_debt_ebitda": _fb('Nettovelka/EBITDA', "-"),
             "peg": info.get('pegRatio') or "-",
-            "roe": info.get('returnOnEquity') or (float(fallback_row['ROE (%)'])/100 if fallback_row is not None and fallback_row['ROE (%)'] != '-' else None),
-            "debt_to_equity": info.get('debtToEquity') or (fallback_row['Velka/OmaP (%)'] if fallback_row is not None else "-"),
-            "dividend_yield": info.get('dividendYield') or (float(fallback_row['Osinko TTM (%)'])/100 if fallback_row is not None and 'Osinko TTM (%)' in fallback_row else None),
-            "buyback_yield": fallback_row['Buyback TTM (%)'] if fallback_row is not None and 'Buyback TTM (%)' in fallback_row else 0.0,
-            "total_yield": fallback_row['Omistajille TTM (%)'] if fallback_row is not None and 'Omistajille TTM (%)' in fallback_row else "-",
-            "ath_drop": fallback_row['ATH Dippi (%)'] if fallback_row is not None else "-",
-            "52w_drop": fallback_row['52v Dippi (%)'] if fallback_row is not None else "-",
+            "roe": info.get('returnOnEquity') or (float(fallback_row['ROE (%)'])/100 if fallback_row is not None and _is_number(fallback_row.get('ROE (%)')) else None),
+            "debt_to_equity": info.get('debtToEquity') or _fb('Velka/OmaP (%)', "-"),
+            "dividend_yield": info.get('dividendYield') or (float(fallback_row['Osinko TTM (%)'])/100 if fallback_row is not None and _is_number(fallback_row.get('Osinko TTM (%)')) else None),
+            "buyback_yield": _fb('Buyback TTM (%)', 0.0),
+            "total_yield": _fb('Omistajille TTM (%)', "-"),
+            "ath_drop": _fb('ATH Dippi (%)', "-"),
+            "52w_drop": _fb('52v Dippi (%)', "-"),
             "df_hist": df_hist,
-            "df_est": df_est
+            "df_est": df_est,
+            "df_revisions": df_revisions,
+            "revision_signal": revision_signal,
+            "news": news_items,
         }
     except Exception:
         # Täydellinen suojaus: käytetään taulukon valmiita lukuja
         return {
             "symbol": symbol,
-            "name": fallback_row['Nimi'] if fallback_row is not None else symbol,
-            "sector": "Pörssiyhtiö",
-            "industry": fallback_row['Alue'] if fallback_row is not None else "Osakemarkkinat",
+            "name": _fb('Nimi', symbol),
+            "sector": _fb('Sektori', "Pörssiyhtiö"),
+            "industry": _fb('Alue', "Osakemarkkinat"),
             "summary": f"{symbol} on seurantalistan kriteerit täyttävä laatuyhtiö.",
-            "price": fallback_row['Hinta'] if fallback_row is not None else "-",
+            "price": _fb('Hinta', "-"),
             "currency": "",
-            "market_cap": fallback_row['Market Cap (M€/$)'] if fallback_row is not None else "-",
+            "market_cap": _fb('Market Cap (M€/$)', "-"),
             "pe": "-",
-            "fwd_pe": fallback_row['Fwd P/E 27'] if fallback_row is not None else "-",
-            "fwd_pe28": fallback_row['Fwd P/E 28'] if fallback_row is not None else "-",
+            "fwd_pe": _fb('Fwd P/E 27', "-"),
+            "fwd_pe28": _fb('Fwd P/E 28', "-"),
+            "ev_ebit": _fb('EV/EBIT', "-"),
+            "fcf_yield": _fb('FCF Yield (%)', "-"),
+            "fcf_covered": _fb('FCF-katettu', "-"),
+            "net_debt_ebitda": _fb('Nettovelka/EBITDA', "-"),
             "peg": "-",
-            "roe": float(fallback_row['ROE (%)'])/100 if fallback_row is not None and fallback_row['ROE (%)'] != '-' else None,
-            "debt_to_equity": fallback_row['Velka/OmaP (%)'] if fallback_row is not None else "-",
-            "dividend_yield": float(fallback_row['Osinko TTM (%)'])/100 if fallback_row is not None and 'Osinko TTM (%)' in fallback_row else None,
-            "buyback_yield": fallback_row['Buyback TTM (%)'] if fallback_row is not None and 'Buyback TTM (%)' in fallback_row else 0.0,
-            "total_yield": fallback_row['Omistajille TTM (%)'] if fallback_row is not None else "-",
-            "ath_drop": fallback_row['ATH Dippi (%)'] if fallback_row is not None else "-",
-            "52w_drop": fallback_row['52v Dippi (%)'] if fallback_row is not None else "-",
+            "roe": float(fallback_row['ROE (%)'])/100 if fallback_row is not None and _is_number(fallback_row.get('ROE (%)')) else None,
+            "debt_to_equity": _fb('Velka/OmaP (%)', "-"),
+            "dividend_yield": float(fallback_row['Osinko TTM (%)'])/100 if fallback_row is not None and _is_number(fallback_row.get('Osinko TTM (%)')) else None,
+            "buyback_yield": _fb('Buyback TTM (%)', 0.0),
+            "total_yield": _fb('Omistajille TTM (%)', "-"),
+            "ath_drop": _fb('ATH Dippi (%)', "-"),
+            "52w_drop": _fb('52v Dippi (%)', "-"),
             "df_hist": pd.DataFrame(),
-            "df_est": pd.DataFrame()
+            "df_est": pd.DataFrame(),
+            "df_revisions": pd.DataFrame(),
+            "revision_signal": "Ei ennusterevisiodataa",
+            "news": [],
         }
 
 def _is_gemini_overload_error(exc):
@@ -719,15 +1022,35 @@ def _is_gemini_overload_error(exc):
 
 
 def _build_gemini_prompt(data):
-    """Rakentaa tiiviin ja nopeasti generoitavan analyysikehotteen yhtiön luvuista."""
-    return f"""Olet kokenut osakeanalyytikko. Laadi suomeksi napakka, selkeä ja ytimekäs sijoitusyhteenveto (yhteensä noin 250–350 sanaa) seuraavasta pörssiyhtiöstä:
+    """Rakentaa tiiviin analyysikehotteen sisältäen kassavirtaluvut, ennusterevisiot ja tuoreet uutiset."""
+    df_rev = data.get('df_revisions')
+    rev_block = (
+        df_rev.to_markdown(index=False)
+        if df_rev is not None and not df_rev.empty
+        else 'Ei ennusterevisiodataa saatavilla'
+    )
 
-YHTIÖN PERUSTIEDOT:
-- Nimi: {data['name']} ({data['symbol']})
-- Toimiala & Sektori: {data['industry']} | {data['sector']}
+    news_items = data.get('news') or []
+    if news_items:
+        news_lines = []
+        for n in news_items[:6]:
+            line = f"- [{n.get('date', '-')}] {n.get('title', '')} ({n.get('publisher', '')})"
+            if n.get('summary'):
+                line += f": {n['summary'][:140]}"
+            news_lines.append(line)
+        news_block = "\n".join(news_lines)
+    else:
+        news_block = "Ei tuoreita uutisotsikoita saatavilla"
+
+    return f"""Olet kokenut osakeanalyytikko. Laadi suomeksi napakka, selkeä ja kriittinen sijoitusyhteenveto (noin 250–380 sanaa) seuraavasta pörssiyhtiöstä:
+
+YHTIÖN PERUSTIEDOT & ARVOANSA-MITTARIT:
+- Nimi: {data['name']} ({data['symbol']}) | Sektori: {data['sector']} ({data['industry']})
 - Nykykurssi: {data['price']} (ATH-dippi: {data['ath_drop']}%, 52v-dippi: {data['52w_drop']}%)
-- Arvostus: Fwd P/E 2027: {data['fwd_pe']}, Fwd P/E 2028: {data['fwd_pe28']}
-- ROE: {round(data['roe']*100, 1) if data['roe'] else '-'}% | Velka/OmaP: {data['debt_to_equity']}% | Omistajapalautus: {data['total_yield']}%
+- Arvostus: Fwd P/E 2027: {data['fwd_pe']}, Fwd P/E 2028: {data['fwd_pe28']}, EV/EBIT: {data.get('ev_ebit', '-')}
+- Kassavirta & Tase: FCF Yield: {data.get('fcf_yield', '-')}% (FCF-katettu: {data.get('fcf_covered', '-')}), Nettovelka/EBITDA: {data.get('net_debt_ebitda', '-')}x, Velka/OmaP: {data['debt_to_equity']}%
+- Kannattavuus & Palautus: ROE: {round(data['roe']*100, 1) if data['roe'] else '-'}% | Omistajapalautus TTM: {data['total_yield']}%
+- Ennusterevisiosignaali: {data.get('revision_signal', '-')}
 
 LIIKETOIMINTAKUVAUS:
 {data['summary'][:500]}
@@ -738,17 +1061,23 @@ TALOUSLUVUT (3V):
 ENNUSTEET (2V):
 {data['df_est'].to_markdown(index=False) if not data['df_est'].empty else 'Ei ennustetaulukkoa saatavilla'}
 
+TULOSENNUSTEIDEN TRENDI & REVISIOT (30–90 PV):
+{rev_block}
+
+TUOREIMMAT UUTISET (Miksi osake on liikkunut?):
+{news_block}
+
 Vastaa tiiviisti tällä rakenteella:
 ### 1. 🏢 Liiketoimintamalli ja markkina-asema
 (2–3 virkettä)
-### 2. 📊 Talouskehitys ja ennusteet
-(2–3 virkettä toteutuneista luvuista ja ennusteista)
-### 3. 💪 Keskeiset vahvuudet
-- 3 lyhyttä luetelmakohtaa
-### 4. ⚠️ Keskeiset riskit ja heikkoudet
-- 3 lyhyttä luetelmakohtaa
+### 2. 📊 Talouskehitys, kassavirta ja ennusterevisiot
+(2–3 virkettä: tukevatko kassavirta ja analyytikkorevisiot käännettä vai hiipuuko tulos?)
+### 3. 📰 Miksi osake on dipannut? (Tilapäinen häiriö vs. arvoansa)
+(2–3 virkettä tuoreiden uutisten ja tase-/kassavirtalukujen valossa)
+### 4. 💪 Vahvuudet & ⚠️ Keskeiset riskit
+- 3 lyhyttä vahvuutta ja 3 lyhyttä riskiä
 ### 5. ⚖️ Sijoittajan yhteenveto
-(2–3 virkettä: onko nykyinen dippi kiinnostava ja millaiselle sijoittajalle osake sopii)
+(2–3 virkettä: onko nykyinen dippi houkutteleva ostopaikka vai arvoansa?)
 """
 
 
@@ -812,14 +1141,43 @@ def build_rule_based_analysis(data, has_api_key=False):
     elif pe_val > 30:
         weaknesses.append(f"**Korkeahko arvostuskerroin (Fwd P/E {pe_val:.1f}):** Odotukset ovat korkealla, mikä voi lisätä kurssiheiluntaa tulospettymysten sattuessa.")
 
-    if debt_val > 0 and debt_val < 75:
+    if _is_number(data.get('ev_ebit')):
+        ev_e = float(data['ev_ebit'])
+        if ev_e <= 12:
+            strengths.append(f"**Houkutteleva EV/EBIT ({ev_e:.1f}):** Yritysarvo on edullinen suhteessa liikevoittoon myös velat huomioiden.")
+        elif ev_e >= 25:
+            weaknesses.append(f"**Korkea EV/EBIT ({ev_e:.1f}):** Taseoikaistu arvostus on vaativa.")
+
+    if _is_number(data.get('fcf_yield')):
+        fcf_y = float(data['fcf_yield'])
+        if fcf_y >= 6.0:
+            strengths.append(f"**Vahva vapaa kassavirta (FCF Yield {fcf_y:.1f} %):** Yhtiö tuottaa runsaasti aitoa kassavirtaa markkina-arvoonsa nähden.")
+        elif fcf_y <= 0:
+            weaknesses.append(f"**Negatiivinen vapaa kassavirta (FCF Yield {fcf_y:.1f} %):** Kassavirta ei tue arvostusta tai voitonjakoa (arvoansariski).")
+
+    if data.get('fcf_covered') == "⚠️":
+        weaknesses.append("**Omistajapalautus ylittää vapaan kassavirran:** Osingot ja omien ostot eivät ole täysin vapaan kassavirran kattamia.")
+
+    if _is_number(data.get('net_debt_ebitda')):
+        nd = float(data['net_debt_ebitda'])
+        if nd <= 0:
+            strengths.append(f"**Nettokassainen tase (Nettovelka/EBITDA {nd:.2f}x):** Kassaa on enemmän kuin velkaa.")
+        elif nd >= 3.5:
+            weaknesses.append(f"**Korkea nettovelkaisuus (Nettovelka/EBITDA {nd:.2f}x):** Velkataakka kasvattaa rahoitusriskiä.")
+    elif debt_val > 0 and debt_val < 75:
         strengths.append(f"**Vahva ja vakaa tase (Velkaantuneisuus {debt_val:.0f} %):** Alhainen velkaisuus antaa taloudellista liikkumavaraa ja suojaa korkojen nousulta.")
     elif debt_val > 150:
         weaknesses.append(f"**Kohonnut velkaantuneisuus (Velka/OmaP {debt_val:.0f} %):** Taseessa on runsaasti velkaa, mikä nostaa rahoitusriskiä suhdannelaskussa.")
 
+    rev_sig = data.get('revision_signal', '')
+    if "nousutrendissä" in rev_sig.lower():
+        strengths.append(f"**Positiiviset tulosrevisiot ({rev_sig}):** Analyytikot ovat nostaneet tulosennusteita viimeisen 30–90 päivän aikana.")
+    elif "laskutrendissä" in rev_sig.lower():
+        weaknesses.append(f"**Laskevat tulosennusteet ({rev_sig}):** Analyytikot ovat leikanneet ennusteita — tarkista uutisista johtuuko dippi pysyvästä vastatuulesta.")
+
     try:
         tot_y = float(data['total_yield'])
-        if tot_y >= 5.0:
+        if tot_y >= 5.0 and data.get('fcf_covered') != "❌":
             strengths.append(f"**Erinomainen kokonaisomistajatuotto ({tot_y:.1f} % TTM):** Yhtiö palkitsee omistajia anteliaasti osingoilla ja omien osakkeiden ostoilla.")
     except Exception:
         pass
@@ -838,7 +1196,7 @@ def build_rule_based_analysis(data, has_api_key=False):
     strengths_html = "\n".join([f"- {s}" for s in strengths])
     weaknesses_html = "\n".join([f"- {w}" for w in weaknesses])
     hint = (
-        "*💡 Paina yllä olevaa **Luo Gemini AI -analyysi** -nappia saadaksesi syvällisemmän tekoälyanalyysin.*"
+        "*💡 Paina yllä olevaa **Luo Gemini AI -analyysi** -nappia saadaksesi syvällisemmän tekoälyanalyysin (sisältää tuoreet uutiset & ennusterevisiot).*"
         if has_api_key
         else "*💡 Haluatko syvemmän Gemini AI -tekstianalyysin? Syötä ilmainen Gemini API -avain vasemman reunan sivupalkkiin.*"
     )
@@ -967,19 +1325,35 @@ def generate_gemini_analysis(data, api_key=None, model_name=DEFAULT_GEMINI_MODEL
 # 5. SUODATUS JA STREAMLIT KÄYTTÖLIITTYMÄ
 # -------------------------------------------------------------
 
-def apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, search_query=""):
+def apply_filters(
+    df_raw,
+    min_mcap,
+    min_drop_ath,
+    max_pe27,
+    min_roe,
+    search_query="",
+    selected_sectors=None,
+    max_ev_ebit=None,
+    min_fcf_yield=None,
+    max_net_debt_ebitda=None,
+    require_fcf_covered=False,
+):
     """Suodattaa skannatun datan sivupalkin säätimillä ilman uutta Yahoo-hakua."""
     df_filtered = df_raw.copy()
 
-    # 0. Minimi Markkina-arvo
+    # 0. Sektorisuodatin
+    if selected_sectors and 'Sektori' in df_filtered.columns:
+        df_filtered = df_filtered[df_filtered['Sektori'].isin(selected_sectors)]
+
+    # 1. Minimi Markkina-arvo
     if 'Market Cap (M€/$)' in df_filtered.columns:
         df_filtered = df_filtered[df_filtered['Market Cap (M€/$)'] >= min_mcap]
 
-    # 1. ATH Dippi
+    # 2. ATH Dippi
     if 'ATH Dippi (%)' in df_filtered.columns:
         df_filtered = df_filtered[df_filtered['ATH Dippi (%)'] <= min_drop_ath]
 
-    # 2. P/E 27
+    # 3. P/E 27
     def filter_pe(val):
         if val == "-":
             return True
@@ -991,7 +1365,7 @@ def apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, search_quer
     if 'Fwd P/E 27' in df_filtered.columns:
         df_filtered = df_filtered[df_filtered['Fwd P/E 27'].apply(filter_pe)]
 
-    # 3. ROE
+    # 4. ROE
     def filter_roe(val):
         if val == "-":
             return False
@@ -1003,14 +1377,45 @@ def apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, search_quer
     if 'ROE (%)' in df_filtered.columns:
         df_filtered = df_filtered[df_filtered['ROE (%)'].apply(filter_roe)]
 
-    # 4. Hakusuodatin
+    # 5. EV/EBIT (arvoansa- ja taseoikaistu arvostussuodatin; "-" sallitaan esim. pankeille)
+    if max_ev_ebit is not None and max_ev_ebit < 50.0 and 'EV/EBIT' in df_filtered.columns:
+        def filter_ev_ebit(val):
+            if not _is_number(val):
+                return True
+            return float(val) <= max_ev_ebit
+        df_filtered = df_filtered[df_filtered['EV/EBIT'].apply(filter_ev_ebit)]
+
+    # 6. FCF Yield (%) ("-" sallitaan esim. rahoitussektorille, negatiiviset karsitaan kun min_fcf_yield >= 0)
+    if min_fcf_yield is not None and min_fcf_yield > -10.0 and 'FCF Yield (%)' in df_filtered.columns:
+        def filter_fcf(val):
+            if not _is_number(val):
+                return True
+            return float(val) >= min_fcf_yield
+        df_filtered = df_filtered[df_filtered['FCF Yield (%)'].apply(filter_fcf)]
+
+    # 7. Nettovelka / EBITDA ("-" sallitaan rahoitussektorille, nettokassaiset < 0 pääsevät läpi)
+    if max_net_debt_ebitda is not None and max_net_debt_ebitda < 10.0 and 'Nettovelka/EBITDA' in df_filtered.columns:
+        def filter_net_debt(val):
+            if not _is_number(val):
+                return True
+            return float(val) <= max_net_debt_ebitda
+        df_filtered = df_filtered[df_filtered['Nettovelka/EBITDA'].apply(filter_net_debt)]
+
+    # 8. Kassavirtasuoja (tiukka: FCF > 0 ja kattaa osingot + buybackit)
+    if require_fcf_covered and 'FCF-katettu' in df_filtered.columns:
+        df_filtered = df_filtered[df_filtered['FCF-katettu'] == "✅"]
+
+    # 9. Hakusuodatin
     if search_query:
         q = search_query.lower()
-        df_filtered = df_filtered[
+        mask = (
             df_filtered['Symboli'].astype(str).str.lower().str.contains(q, regex=False, na=False) |
             df_filtered['Nimi'].astype(str).str.lower().str.contains(q, regex=False, na=False) |
             df_filtered['Alue'].astype(str).str.lower().str.contains(q, regex=False, na=False)
-        ]
+        )
+        if 'Sektori' in df_filtered.columns:
+            mask = mask | df_filtered['Sektori'].astype(str).str.lower().str.contains(q, regex=False, na=False)
+        df_filtered = df_filtered[mask]
 
     return df_filtered.reset_index(drop=True)
 
@@ -1065,7 +1470,10 @@ def main():
     """, unsafe_allow_html=True)
 
     st.title("🎯 Laatuyhtiöt Alennuksessa")
-    st.caption("Etsi tilapäisesti pudonneet laatuyhtiöt S&P 500:sta ja Pohjoismaista. Klikkaa osaketta nähdäksesi tekoäly-yhteenvedon ja talousluvut.")
+    st.caption(
+        "Etsi tilapäisesti pudonneet laatuyhtiöt S&P 500:sta ja Pohjoismaista. "
+        "4-pilarin synteesipisteytys: 25 % Arvostus (P/E & EV/EBIT) + 25 % ROE + 25 % FCF Yield + 25 % FCF-katettu omistajapalautus."
+    )
 
     # Sivupalkin asetukset & suodattimet
     with st.sidebar:
@@ -1076,6 +1484,9 @@ def main():
             options=["USA (S&P 500)", "Suomi", "Ruotsi", "Tanska", "Norja"],
             default=["USA (S&P 500)", "Suomi", "Ruotsi", "Tanska", "Norja"]
         )
+
+        # Täytetään dynaamisesti kun skannattu data on ladattu
+        sector_placeholder = st.empty()
 
         min_mcap = st.slider(
             "Minimi Markkina-arvo (M€/$):",
@@ -1089,6 +1500,38 @@ def main():
         min_drop_ath = st.slider("Minimi ATH-dippi (%):", min_value=-80, max_value=0, value=-15, step=5)
         max_pe27 = st.slider("Maksimi Fwd P/E 2027:", min_value=5.0, max_value=45.0, value=30.0, step=1.0)
         min_roe = st.slider("Minimi ROE (%):", min_value=0.0, max_value=35.0, value=10.0, step=1.0)
+
+        st.divider()
+        st.subheader("🛡️ Arvoansa-suodattimet")
+        max_ev_ebit = st.slider(
+            "Maksimi EV/EBIT:",
+            min_value=5.0,
+            max_value=50.0,
+            value=50.0,
+            step=1.0,
+            help="Taseoikaistu arvostus (50 = ei rajoitusta). Esim. alle 15–20 karsii kalliit ja velkaiset yhtiöt."
+        )
+        min_fcf_yield = st.slider(
+            "Minimi FCF Yield (%):",
+            min_value=-10.0,
+            max_value=15.0,
+            value=0.0,
+            step=0.5,
+            help="Karsii negatiivisen vapaan kassavirran yhtiöt. Rahoitussektorin puuttuvat arvot ('-') sallitaan ellei kassavirtasuoja ole päällä."
+        )
+        max_net_debt_ebitda = st.slider(
+            "Maksimi Nettovelka / EBITDA:",
+            min_value=0.0,
+            max_value=10.0,
+            value=4.0,
+            step=0.5,
+            help="Karsii raskaasti velkaantuneet yhtiöt (10 = ei rajoitusta). Nettokassaiset (< 0) pääsevät aina läpi."
+        )
+        require_fcf_covered = st.checkbox(
+            "Vain FCF-katetut (FCF ≥ Osinko + Buyback)",
+            value=False,
+            help="Tiukka kassavirtasuoja: kelpuuttaa vain yhtiöt, joiden vapaa kassavirta kattaa täysin osingot ja omien ostot (✅)."
+        )
 
         st.divider()
         st.subheader("🤖 Tekoälyasetukset")
@@ -1142,8 +1585,25 @@ def main():
         st.warning("Ei dataa saatavilla tai valituilta markkinoilta ei löytynyt kohteita.")
         st.stop()
 
+    # Täytetään sektorisuodatin ladatuista sektoreista (tyhjä = kaikki sektorit)
+    available_sectors = sorted(df_raw['Sektori'].dropna().unique().tolist()) if 'Sektori' in df_raw.columns else []
+    selected_sectors = sector_placeholder.multiselect(
+        "Valitse sektorit (tyhjä = kaikki):",
+        options=available_sectors,
+        default=[],
+        placeholder="Kaikki sektorit",
+    )
+
+    filter_kwargs = dict(
+        selected_sectors=selected_sectors,
+        max_ev_ebit=max_ev_ebit,
+        min_fcf_yield=min_fcf_yield,
+        max_net_debt_ebitda=max_net_debt_ebitda,
+        require_fcf_covered=require_fcf_covered,
+    )
+
     # Suodatetaan käyttäjän säätimien mukaan (ennen hakukenttää mittareita varten)
-    df_criteria = apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe)
+    df_criteria = apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, **filter_kwargs)
 
     # Mittaristokortit
     col1, col2, col3, col4 = st.columns(4)
@@ -1208,10 +1668,10 @@ def main():
     st.divider()
 
     # Hakukenttä ja taulukko
-    st.subheader("📋 Pörssiseula – Valitse osake nähdäksesi AI-yhteenvedon ja talousluvut")
+    st.subheader("📋 Pörssiseula – Valitse osake nähdäksesi AI-yhteenvedon, ennusterevisiot ja uutiset")
 
-    search_query = st.text_input("🔍 Etsi osaketta nimellä, symbolilla tai maalla:", placeholder="Esim. Novo, Adobe, Suomi...")
-    df_filtered = apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, search_query=search_query)
+    search_query = st.text_input("🔍 Etsi osaketta nimellä, symbolilla, maalla tai sektorilla:", placeholder="Esim. Novo, Adobe, Suomi, Technology...")
+    df_filtered = apply_filters(df_raw, min_mcap, min_drop_ath, max_pe27, min_roe, search_query=search_query, **filter_kwargs)
 
     # Interaktiivinen taulukko rivivalinnalla
     event = st.dataframe(
@@ -1222,12 +1682,23 @@ def main():
         selection_mode="single-row",
         column_config={
             "Symboli": st.column_config.TextColumn("Symboli", width="small"),
-            "Synteesi (0-100)": st.column_config.ProgressColumn("Synteesi 🏆", min_value=0, max_value=100, format="%.1f"),
+            "Sektori": st.column_config.TextColumn("Sektori"),
+            "Synteesi (0-100)": st.column_config.ProgressColumn(
+                "Synteesi 🏆",
+                min_value=0,
+                max_value=100,
+                format="%.1f",
+                help="25% Arvostus (P/E & EV/EBIT) + 25% ROE + 25% FCF Yield + 25% FCF-katettu omistajapalautus"
+            ),
             "ATH Dippi (%)": st.column_config.NumberColumn("ATH Dippi 🔻", format="%.1f %%"),
             "52v Dippi (%)": st.column_config.NumberColumn("52v Dippi", format="%.1f %%"),
             "Omistajille TTM (%)": st.column_config.NumberColumn("Omistajille 🎁", format="%.2f %%"),
             "Fwd P/E 27": st.column_config.TextColumn("P/E 27 ⚡"),
             "Fwd P/E 28": st.column_config.TextColumn("P/E 28 🔮"),
+            "EV/EBIT": st.column_config.TextColumn("EV/EBIT ⚖️"),
+            "FCF Yield (%)": st.column_config.TextColumn("FCF Yield 💵"),
+            "FCF-katettu": st.column_config.TextColumn("FCF-suoja 🛡️", width="small"),
+            "Nettovelka/EBITDA": st.column_config.TextColumn("Nettovelka/EBITDA"),
             "ROE (%)": st.column_config.TextColumn("ROE ⭐"),
         }
     )
@@ -1253,7 +1724,7 @@ def main():
         selected_ticker = clicked_ticker
 
     # -------------------------------------------------------------
-    # 6. YHTIÖKOHTAINEN AI-SYVÄANALYYSI JA ENNUSTEET
+    # 6. YHTIÖKOHTAINEN AI-SYVÄANALYYSI, ENNUSTETUULET JA UUTISET
     # -------------------------------------------------------------
 
     if selected_ticker and selected_ticker != "(Valitse taulukosta tai valitse tästä valikosta)":
@@ -1264,22 +1735,35 @@ def main():
 
         st.markdown(f"## 🤖 AI-Yhteenveto & Talousanalyysi: **{selected_ticker}** ({selected_row['Nimi'] if selected_row is not None else ''})")
 
-        with st.spinner(f"Haetaan yhtiön {selected_ticker} 3v toteutuneet talousluvut ja 2v konsensusennusteet..."):
+        with st.spinner(f"Haetaan yhtiön {selected_ticker} talousluvut, ennusterevisiot ja tuoreet uutiset..."):
             deep_data = get_company_deep_dive(selected_ticker, fallback_row=selected_row)
 
         if not deep_data:
             st.error(f"Yhtiön {selected_ticker} tarkempia tietoja ei voitu noutaa.")
         else:
+            st.caption(
+                f"Sektori: **{deep_data['sector']}** · Ennusterevisiot (30–90 pv): **{deep_data.get('revision_signal', '-')}** "
+                f"· Nettovelka/EBITDA: **{deep_data.get('net_debt_ebitda', '-')}x** · FCF-suoja: **{deep_data.get('fcf_covered', '-')}**"
+            )
+
             # Päämittarit kortteina
-            mcol1, mcol2, mcol3, mcol4, mcol5 = st.columns(5)
+            mcol1, mcol2, mcol3, mcol4, mcol5, mcol6 = st.columns(6)
             mcol1.metric("Nykykurssi", f"{deep_data['price']} {deep_data['currency']}")
             mcol2.metric("Fwd P/E 27", str(deep_data['fwd_pe']))
-            mcol3.metric("Fwd P/E 28", str(deep_data['fwd_pe28']))
-            mcol4.metric("ROE", f"{round(deep_data['roe']*100, 1)} %" if deep_data['roe'] else "-")
-            mcol5.metric("Omistajapalautus", f"{deep_data['total_yield']} %")
+            mcol3.metric("EV/EBIT", str(deep_data.get('ev_ebit', '-')))
+            fcf_disp = f"{deep_data['fcf_yield']} %" if _is_number(deep_data.get('fcf_yield')) else "-"
+            mcol4.metric("FCF Yield", fcf_disp)
+            mcol5.metric("ROE", f"{round(deep_data['roe']*100, 1)} %" if deep_data['roe'] else "-")
+            mcol6.metric("Omistajapalautus", f"{deep_data['total_yield']} %")
 
-            # Välilehdet: 1. AI-Yhteenveto | 2. 3v Taloushistoria | 3. 2v Ennusteet
-            tab1, tab2, tab3 = st.tabs(["💡 AI-Analyysi (Vahvuudet & Heikkoudet)", "📊 3v Talousluvut (Toteutuneet)", "🔮 2v Ennusteet (Konsensus)"])
+            # Välilehdet: 1. AI-Yhteenveto | 2. 3v Taloushistoria | 3. 2v Ennusteet & Revisiot | 4. Tuoreet uutiset
+            news_count = len(deep_data.get('news') or [])
+            tab1, tab2, tab3, tab4 = st.tabs([
+                "💡 AI-Analyysi",
+                "📊 3v Talousluvut",
+                "🔮 2v Ennusteet & Revisiot",
+                f"📰 Tuoreet uutiset ({news_count})",
+            ])
 
             with tab1:
                 active_api_key = st.session_state.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
@@ -1352,6 +1836,25 @@ def main():
                     st.dataframe(deep_data['df_est'], use_container_width=True, hide_index=True)
                 else:
                     st.info(f"Yhtiön Fwd P/E 2027 ennuste on {deep_data['fwd_pe']} ja Fwd P/E 2028 on {deep_data['fwd_pe28']}.")
+
+                st.markdown(f"#### 📈 Tulosennusteiden trendi ja revisiot (30–90 pv) — {deep_data.get('revision_signal', '')}")
+                df_rev = deep_data.get('df_revisions')
+                if df_rev is not None and not df_rev.empty:
+                    st.dataframe(df_rev, use_container_width=True, hide_index=True)
+                else:
+                    st.info("Analyytikoiden 30–90 pv ennusterevisiodataa ei ole saatavilla tälle yhtiölle.")
+
+            with tab4:
+                st.markdown("#### 📰 Yhtiön tuoreimmat uutiset (Yahoo Finance)")
+                news_list = deep_data.get('news') or []
+                if news_list:
+                    for item in news_list:
+                        title_md = f"[{item['title']}]({item['url']})" if item.get('url') else item['title']
+                        st.markdown(f"**{item['date']}** · *{item['publisher']}* — {title_md}")
+                        if item.get('summary'):
+                            st.caption(item['summary'])
+                else:
+                    st.info("Tuoreita uutisia ei löytynyt tälle yhtiölle Yahoo Financesta.")
 
     st.divider()
 
