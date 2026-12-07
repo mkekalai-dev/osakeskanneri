@@ -30,6 +30,14 @@ MAX_CACHEABLE_FAILURE_RATIO = 0.10
 
 STRING_DISPLAY_COLUMNS = ['Fwd P/E 27', 'Fwd P/E 28', 'ROE (%)', 'Liikevoitto-%', 'Velka/OmaP (%)']
 
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+GEMINI_MODELS = {
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen (Suositus – ilmainen & maksullinen)",
+    "gemini-4-neon": "Gemini 4 Neon (Maksullinen – syvempi analyysi)",
+    "gemini-4-carbon": "Gemini 4 Carbon (Maksullinen – syvin päättely)",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (Nopein – ilmainen & maksullinen)",
+}
+
 FALLBACK_SP500 = [
     "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "ADBE", "NKE", "SBUX", "LULU",
     "V", "MA", "COST", "CRM", "INTU", "QCOM", "UNH", "ZTS", "DVA", "AMP",
@@ -683,13 +691,14 @@ def get_company_deep_dive(symbol, fallback_row=None):
             "df_est": pd.DataFrame()
         }
 
-def generate_gemini_analysis(data, api_key=None):
+def generate_gemini_analysis(data, api_key=None, model_name=DEFAULT_GEMINI_MODEL):
     """Luo kattavan AI-yhteenvedon Gemini-mallilla tai älykkäällä sääntöpohjaisella moottorilla."""
     if not data:
         return "Tietoja ei voitu noutaa."
 
-    # Jos API-avain on annettu, kutsutaan Google Geminiä
+    # Jos API-avain on annettu, kutsutaan Google Geminiä (virallinen google-genai SDK)
     if api_key and api_key.strip():
+        selected_model = (model_name or DEFAULT_GEMINI_MODEL).strip()
         try:
             prompt = f"""
 Olet kokenut osakeanalyytikko ja salkunhoitaja. Laadi suomeksi asiantunteva, terävä ja selkeä sijoitusyhteenveto seuraavasta pörssiyhtiöstä:
@@ -728,26 +737,16 @@ Laadi vastaus seuraavalla selkeällä rakenteella:
 ### 5. ⚖️ Sijoittajan yhteenveto & Punninta
 (Objektiivinen arvio: millaiselle sijoittajalle osake sopii ja onko nykyinen dippi houkutteleva ostopaikka)
 """
-            # 1. Yritetään uutta virallista google.genai -kirjastoa
-            try:
-                from google import genai
-                client = genai.Client(api_key=api_key.strip())
-                resp = client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=prompt
-                )
-                if resp and resp.text:
-                    return resp.text
-            except Exception:
-                # 2. Fallback google.generativeai
-                import google.generativeai as legacy_genai
-                legacy_genai.configure(api_key=api_key.strip())
-                model = legacy_genai.GenerativeModel("gemini-1.5-flash")
-                resp = model.generate_content(prompt)
-                if resp and resp.text:
-                    return resp.text
+            from google import genai
+            client = genai.Client(api_key=api_key.strip())
+            resp = client.models.generate_content(
+                model=selected_model,
+                contents=prompt
+            )
+            if resp and resp.text:
+                return f"{resp.text}\n\n---\n*🤖 Analyysi tuotettu mallilla: `{selected_model}`*"
         except Exception as err:
-            st.warning(f"Gemini API -kutsu ei onnistunut ({err}). Näytetään sääntöpohjainen analyysi.")
+            st.warning(f"Gemini API -kutsu mallilla `{selected_model}` ei onnistunut ({err}). Näytetään sääntöpohjainen analyysi.")
 
     # AUTOMATISOITU SÄÄNTÖPOHJAINEN ANALYYSI (toimii aina ilman API-avaintakin!)
     roe_val = data['roe'] * 100 if data['roe'] else 0
@@ -952,8 +951,19 @@ def main():
             type="password",
             help="Voit hakea ilmaisen API-avaimen osoitteesta aistudio.google.com"
         )
-        if gemini_key_input:
-            st.session_state["gemini_api_key"] = gemini_key_input
+        st.session_state["gemini_api_key"] = gemini_key_input.strip()
+
+        model_options = list(GEMINI_MODELS.keys())
+        default_model = st.session_state.get("gemini_model", DEFAULT_GEMINI_MODEL)
+        default_model_idx = model_options.index(default_model) if default_model in model_options else 0
+        selected_gemini_model = st.selectbox(
+            "Gemini-malli:",
+            options=model_options,
+            index=default_model_idx,
+            format_func=lambda m: GEMINI_MODELS[m],
+            help="Gemini 4 Hydrogen ja 3.5 Flash-Lite toimivat ilmaisella API-tasolla. Neon ja Carbon vaativat maksullisen API-tason."
+        )
+        st.session_state["gemini_model"] = selected_gemini_model
 
         st.divider()
         if st.button("🔄 Pakota päivitys (Tyhjennä välimuisti)", use_container_width=True):
@@ -1118,7 +1128,15 @@ def main():
                 except Exception:
                     pass
 
-                analysis_text = generate_gemini_analysis(deep_data, api_key=active_api_key)
+                if active_api_key and active_api_key.strip():
+                    with st.spinner(f"Luodaan AI-analyysi mallilla `{selected_gemini_model}`..."):
+                        analysis_text = generate_gemini_analysis(
+                            deep_data,
+                            api_key=active_api_key,
+                            model_name=selected_gemini_model
+                        )
+                else:
+                    analysis_text = generate_gemini_analysis(deep_data, api_key="", model_name=selected_gemini_model)
                 st.markdown(f"<div class='ai-box'>{analysis_text}</div>", unsafe_allow_html=True)
 
             with tab2:
