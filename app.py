@@ -31,11 +31,19 @@ MAX_CACHEABLE_FAILURE_RATIO = 0.10
 STRING_DISPLAY_COLUMNS = ['Fwd P/E 27', 'Fwd P/E 28', 'ROE (%)', 'Liikevoitto-%', 'Velka/OmaP (%)']
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_MODELS = {
     "gemini-4-hydrogen": "Gemini 4 Hydrogen (Suositus – ilmainen & maksullinen)",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (Kevyin & nopein – ilmainen)",
     "gemini-4-neon": "Gemini 4 Neon (Maksullinen – syvempi analyysi)",
     "gemini-4-carbon": "Gemini 4 Carbon (Maksullinen – syvin päättely)",
-    "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (Nopein – ilmainen & maksullinen)",
+}
+
+DEFAULT_THINKING_LEVEL = "low"
+THINKING_LEVELS = {
+    "low": "Nopea (low – suositus)",
+    "medium": "Tasapainoinen (medium)",
+    "high": "Syvällinen (high – hitaampi)",
 }
 
 FALLBACK_SP500 = [
@@ -691,64 +699,94 @@ def get_company_deep_dive(symbol, fallback_row=None):
             "df_est": pd.DataFrame()
         }
 
-def generate_gemini_analysis(data, api_key=None, model_name=DEFAULT_GEMINI_MODEL):
-    """Luo kattavan AI-yhteenvedon Gemini-mallilla tai älykkäällä sääntöpohjaisella moottorilla."""
-    if not data:
-        return "Tietoja ei voitu noutaa."
+def _is_gemini_overload_error(exc):
+    """Tunnistaa Gemini API:n ruuhka-, ylikuormitus- ja rate limit -virheet (esim. 503 / 429)."""
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "unavailable",
+            "overloaded",
+            "high demand",
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "too many requests",
+            "try again later",
+        )
+    )
 
-    # Jos API-avain on annettu, kutsutaan Google Geminiä (virallinen google-genai SDK)
-    if api_key and api_key.strip():
-        selected_model = (model_name or DEFAULT_GEMINI_MODEL).strip()
-        try:
-            prompt = f"""
-Olet kokenut osakeanalyytikko ja salkunhoitaja. Laadi suomeksi asiantunteva, terävä ja selkeä sijoitusyhteenveto seuraavasta pörssiyhtiöstä:
+
+def _build_gemini_prompt(data):
+    """Rakentaa tiiviin ja nopeasti generoitavan analyysikehotteen yhtiön luvuista."""
+    return f"""Olet kokenut osakeanalyytikko. Laadi suomeksi napakka, selkeä ja ytimekäs sijoitusyhteenveto (yhteensä noin 250–350 sanaa) seuraavasta pörssiyhtiöstä:
 
 YHTIÖN PERUSTIEDOT:
 - Nimi: {data['name']} ({data['symbol']})
 - Toimiala & Sektori: {data['industry']} | {data['sector']}
 - Nykykurssi: {data['price']} (ATH-dippi: {data['ath_drop']}%, 52v-dippi: {data['52w_drop']}%)
 - Arvostus: Fwd P/E 2027: {data['fwd_pe']}, Fwd P/E 2028: {data['fwd_pe28']}
-- ROE: {round(data['roe']*100, 1) if data['roe'] else '-'}%
-- Velkaantumisaste (Debt/Equity): {data['debt_to_equity']}%
-- Pääomanpalautus (Osinko + Buyback): {data['total_yield']}%
+- ROE: {round(data['roe']*100, 1) if data['roe'] else '-'}% | Velka/OmaP: {data['debt_to_equity']}% | Omistajapalautus: {data['total_yield']}%
 
 LIIKETOIMINTAKUVAUS:
-{data['summary'][:600]}...
+{data['summary'][:500]}
 
-TALOUSLUVUT VIIMEISELTÄ 3 VUODELTA:
-{data['df_hist'].to_markdown(index=False) if not data['df_hist'].empty else 'Ei yksityiskohtaista historiataulukkoa saatavilla'}
+TALOUSLUVUT (3V):
+{data['df_hist'].to_markdown(index=False) if not data['df_hist'].empty else 'Ei historiataulukkoa saatavilla'}
 
-ENNUSTEET SEURAAVALLE 2 VUODELLE:
-{data['df_est'].to_markdown(index=False) if not data['df_est'].empty else 'Ei yksityiskohtaista ennustetaulukkoa saatavilla'}
+ENNUSTEET (2V):
+{data['df_est'].to_markdown(index=False) if not data['df_est'].empty else 'Ei ennustetaulukkoa saatavilla'}
 
-Laadi vastaus seuraavalla selkeällä rakenteella:
-### 1. 🏢 Liiketoimintamalli ja asema markkinassa
-(Tiivis selostus: miten yritys tekee rahaa ja mikä on sen asema toimialallaan)
-
-### 2. 📊 Taloudellinen kehitys ja ennusteet
-(Analysoi 3v toteutunutta tulosta ja 2v ennusteita: miten liikevaihto, tulos ja marginaalit ovat kehittyneet ja miltä tulevaisuus näyttää)
-
-### 3. 💪 Keskeiset vahvuudet (Moat & Kilpailuedut)
-- Listaa 3-4 konkreettista vahvuutta (esim. hinnoitteluvoima, pääoman tuotto, kassa, vallihauta, omien ostot)
-
-### 4. ⚠️ Keskeiset heikkoudet ja riskit
-- Listaa 3-4 konkreettista riskiä/heikkoutta (esim. toimialan syklisyys, velkaantuneisuus, kilpailu, miksi kurssi on laskenut)
-
-### 5. ⚖️ Sijoittajan yhteenveto & Punninta
-(Objektiivinen arvio: millaiselle sijoittajalle osake sopii ja onko nykyinen dippi houkutteleva ostopaikka)
+Vastaa tiiviisti tällä rakenteella:
+### 1. 🏢 Liiketoimintamalli ja markkina-asema
+(2–3 virkettä)
+### 2. 📊 Talouskehitys ja ennusteet
+(2–3 virkettä toteutuneista luvuista ja ennusteista)
+### 3. 💪 Keskeiset vahvuudet
+- 3 lyhyttä luetelmakohtaa
+### 4. ⚠️ Keskeiset riskit ja heikkoudet
+- 3 lyhyttä luetelmakohtaa
+### 5. ⚖️ Sijoittajan yhteenveto
+(2–3 virkettä: onko nykyinen dippi kiinnostava ja millaiselle sijoittajalle osake sopii)
 """
-            from google import genai
-            client = genai.Client(api_key=api_key.strip())
-            resp = client.models.generate_content(
-                model=selected_model,
-                contents=prompt
-            )
-            if resp and resp.text:
-                return f"{resp.text}\n\n---\n*🤖 Analyysi tuotettu mallilla: `{selected_model}`*"
-        except Exception as err:
-            st.warning(f"Gemini API -kutsu mallilla `{selected_model}` ei onnistunut ({err}). Näytetään sääntöpohjainen analyysi.")
 
-    # AUTOMATISOITU SÄÄNTÖPOHJAINEN ANALYYSI (toimii aina ilman API-avaintakin!)
+
+def _build_gemini_config(thinking_level=DEFAULT_THINKING_LEVEL):
+    """Luo GenerateContentConfig-asetuksen kevyemmällä thinking_level-tasolla."""
+    level = (thinking_level or DEFAULT_THINKING_LEVEL).strip().lower()
+    try:
+        from google.genai import types
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=level),
+        )
+    except Exception:
+        return None
+
+
+def _format_model_footer(used_model, thinking_level, fallback_from=None):
+    """Muotoilee analyysin loppuun tiedon käytetystä mallista ja mahdollisesta ruuhka-varamallista."""
+    if fallback_from:
+        return (
+            f"\n\n---\n*🤖 Analyysi tuotettu varamallilla `{used_model}` (taso: `{thinking_level}`), "
+            f"koska `{fallback_from}` oli tilapäisesti ruuhkautunut.*"
+        )
+    return f"\n\n---\n*🤖 Analyysi tuotettu mallilla: `{used_model}` (taso: `{thinking_level}`)*"
+
+
+def _build_model_attempt_plan(selected_model):
+    """Palauttaa listan (model_id, is_fallback) yritettävässä järjestyksessä."""
+    plan = [(selected_model, False)]
+    if selected_model != FALLBACK_GEMINI_MODEL:
+        plan.append((FALLBACK_GEMINI_MODEL, True))
+    return plan
+
+
+def build_rule_based_analysis(data, has_api_key=False):
+    """Välitön sääntöpohjainen pikatiivistelmä (toimii aina ilman API-kutsua)."""
+    if not data:
+        return "Tietoja ei voitu noutaa."
+
     roe_val = data['roe'] * 100 if data['roe'] else 0
     try:
         pe_val = float(data['fwd_pe'])
@@ -758,28 +796,27 @@ Laadi vastaus seuraavalla selkeällä rakenteella:
         debt_val = float(data['debt_to_equity'])
     except Exception:
         debt_val = 0.0
-    
+
     strengths = []
     weaknesses = []
-    
-    # Vahvuudet
+
     if roe_val >= 20:
         strengths.append(f"**Huippuluokan pääoman tuotto (ROE {roe_val:.1f} %):** Yhtiö kuuluu tuottavuudeltaan pörssin parhaaseen kymmenykseen.")
     elif roe_val >= 12:
         strengths.append(f"**Vahva kannattavuus (ROE {roe_val:.1f} %):** Pääoman tuotto ylittää selvästi pääomakustannuksen.")
     else:
         weaknesses.append(f"**Maltillinen pääoman tuotto (ROE {roe_val:.1f} %):** Kannattavuus jää jälkeen parhaista laatuyhtiöistä.")
-        
+
     if pe_val < 15:
         strengths.append(f"**Matalat tuloskertoimet (Fwd P/E 2027: {pe_val:.1f}):** Arvostus tarjoaa turvamarginaalia pitkän aikavälin sijoittajalle.")
     elif pe_val > 30:
         weaknesses.append(f"**Korkeahko arvostuskerroin (Fwd P/E {pe_val:.1f}):** Odotukset ovat korkealla, mikä voi lisätä kurssiheiluntaa tulospettymysten sattuessa.")
-        
+
     if debt_val > 0 and debt_val < 75:
         strengths.append(f"**Vahva ja vakaa tase (Velkaantuneisuus {debt_val:.0f} %):** Alhainen velkaisuus antaa taloudellista liikkumavaraa ja suojaa korkojen nousulta.")
     elif debt_val > 150:
         weaknesses.append(f"**Kohonnut velkaantuneisuus (Velka/OmaP {debt_val:.0f} %):** Taseessa on runsaasti velkaa, mikä nostaa rahoitusriskiä suhdannelaskussa.")
-        
+
     try:
         tot_y = float(data['total_yield'])
         if tot_y >= 5.0:
@@ -800,8 +837,13 @@ Laadi vastaus seuraavalla selkeällä rakenteella:
 
     strengths_html = "\n".join([f"- {s}" for s in strengths])
     weaknesses_html = "\n".join([f"- {w}" for w in weaknesses])
+    hint = (
+        "*💡 Paina yllä olevaa **Luo Gemini AI -analyysi** -nappia saadaksesi syvällisemmän tekoälyanalyysin.*"
+        if has_api_key
+        else "*💡 Haluatko syvemmän Gemini AI -tekstianalyysin? Syötä ilmainen Gemini API -avain vasemman reunan sivupalkkiin.*"
+    )
 
-    auto_text = f"""
+    return f"""
 ### 🏢 {data['name']} ({data['symbol']}) – {data['industry']}
 {data['summary'][:350]}...
 
@@ -812,9 +854,114 @@ Laadi vastaus seuraavalla selkeällä rakenteella:
 {weaknesses_html}
 
 ---
-*💡 Haluatko syvemmän Gemini AI -tekstianalyysin? Syötä ilmainen Gemini API -avain vasemman reunan sivupalkkiin.*
+{hint}
 """
-    return auto_text
+
+
+def stream_gemini_analysis(data, api_key, model_name=DEFAULT_GEMINI_MODEL, thinking_level=DEFAULT_THINKING_LEVEL):
+    """Striimaa Gemini-analyysin paloittain. Yrittää kerran uudelleen ja vaihtaa ruuhkassa varamalliin."""
+    selected_model = (model_name or DEFAULT_GEMINI_MODEL).strip()
+    level = (thinking_level or DEFAULT_THINKING_LEVEL).strip().lower()
+    prompt = _build_gemini_prompt(data)
+    config = _build_gemini_config(level)
+
+    from google import genai
+    client = genai.Client(api_key=api_key.strip())
+
+    last_err = None
+    for candidate_model, is_fallback in _build_model_attempt_plan(selected_model):
+        max_attempts = 2 if not is_fallback else 1
+        for attempt in range(max_attempts):
+            try:
+                kwargs = {"model": candidate_model, "contents": prompt}
+                if config is not None:
+                    kwargs["config"] = config
+                stream_iter = iter(client.models.generate_content_stream(**kwargs))
+
+                # Haetaan ensimmäinen tekstipala ennen yieldiä, jotta 503/ruuhka saadaan kiinni siististi
+                first_chunk = ""
+                for chunk in stream_iter:
+                    txt = getattr(chunk, "text", None)
+                    if txt:
+                        first_chunk = txt
+                        break
+
+                if not first_chunk:
+                    raise RuntimeError("Tyhjä vastaus mallilta")
+
+                yield first_chunk
+                for chunk in stream_iter:
+                    txt = getattr(chunk, "text", None)
+                    if txt:
+                        yield txt
+                yield _format_model_footer(
+                    candidate_model,
+                    level,
+                    fallback_from=selected_model if is_fallback else None,
+                )
+                return
+            except Exception as err:
+                last_err = err
+                if _is_gemini_overload_error(err):
+                    if attempt + 1 < max_attempts:
+                        time.sleep(1.5)
+                        continue
+                    # Siirrytään varamalliin (jos sellainen on listassa)
+                    break
+                # Ei-ruuhkavirhe (esim. virheellinen API-avain) -> lopetetaan heti
+                raise
+
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("Gemini-analyysin tuottaminen epäonnistui")
+
+
+def generate_gemini_analysis(data, api_key=None, model_name=DEFAULT_GEMINI_MODEL, thinking_level=DEFAULT_THINKING_LEVEL):
+    """Luo AI-yhteenvedon Gemini-mallilla (retry + ruuhka-varamalli) tai sääntöpohjaisella moottorilla."""
+    if not data:
+        return "Tietoja ei voitu noutaa."
+
+    if api_key and api_key.strip():
+        selected_model = (model_name or DEFAULT_GEMINI_MODEL).strip()
+        level = (thinking_level or DEFAULT_THINKING_LEVEL).strip().lower()
+        prompt = _build_gemini_prompt(data)
+        config = _build_gemini_config(level)
+        last_err = None
+
+        try:
+            from google import genai
+            client = genai.Client(api_key=api_key.strip())
+
+            for candidate_model, is_fallback in _build_model_attempt_plan(selected_model):
+                max_attempts = 2 if not is_fallback else 1
+                for attempt in range(max_attempts):
+                    try:
+                        kwargs = {"model": candidate_model, "contents": prompt}
+                        if config is not None:
+                            kwargs["config"] = config
+                        resp = client.models.generate_content(**kwargs)
+                        if resp and resp.text:
+                            return resp.text + _format_model_footer(
+                                candidate_model,
+                                level,
+                                fallback_from=selected_model if is_fallback else None,
+                            )
+                        raise RuntimeError("Tyhjä vastaus mallilta")
+                    except Exception as err:
+                        last_err = err
+                        if _is_gemini_overload_error(err):
+                            if attempt + 1 < max_attempts:
+                                time.sleep(1.5)
+                                continue
+                            break
+                        raise
+        except Exception as err:
+            last_err = err
+
+        if last_err is not None:
+            st.warning(f"Gemini API -kutsu mallilla `{selected_model}` ei onnistunut ({last_err}). Näytetään sääntöpohjainen analyysi.")
+
+    return build_rule_based_analysis(data, has_api_key=bool(api_key and api_key.strip()))
 
 # -------------------------------------------------------------
 # 5. SUODATUS JA STREAMLIT KÄYTTÖLIITTYMÄ
@@ -965,9 +1112,22 @@ def main():
         )
         st.session_state["gemini_model"] = selected_gemini_model
 
+        thinking_options = list(THINKING_LEVELS.keys())
+        default_thinking = st.session_state.get("gemini_thinking_level", DEFAULT_THINKING_LEVEL)
+        default_thinking_idx = thinking_options.index(default_thinking) if default_thinking in thinking_options else 0
+        selected_thinking_level = st.selectbox(
+            "AI-päättelytaso:",
+            options=thinking_options,
+            index=default_thinking_idx,
+            format_func=lambda lvl: THINKING_LEVELS[lvl],
+            help="Low on selvästi nopein ja kevyin (suositus). High miettii pidempään ennen vastaamista."
+        )
+        st.session_state["gemini_thinking_level"] = selected_thinking_level
+
         st.divider()
         if st.button("🔄 Pakota päivitys (Tyhjennä välimuisti)", use_container_width=True):
             st.cache_data.clear()
+            st.session_state.pop("ai_analyses", None)
             st.rerun()
 
     if not selected_markets:
@@ -1127,17 +1287,57 @@ def main():
                     active_api_key = active_api_key or st.secrets.get("GEMINI_API_KEY", "")
                 except Exception:
                     pass
+                has_api_key = bool(active_api_key and active_api_key.strip())
 
-                if active_api_key and active_api_key.strip():
-                    with st.spinner(f"Luodaan AI-analyysi mallilla `{selected_gemini_model}`..."):
-                        analysis_text = generate_gemini_analysis(
-                            deep_data,
-                            api_key=active_api_key,
-                            model_name=selected_gemini_model
+                ai_cache = st.session_state.setdefault("ai_analyses", {})
+                cache_key = (selected_ticker, selected_gemini_model, selected_thinking_level)
+
+                if has_api_key:
+                    cached_text = ai_cache.get(cache_key)
+                    if cached_text:
+                        st.markdown(f"<div class='ai-box'>{cached_text}</div>", unsafe_allow_html=True)
+                        if st.button("🔄 Luo Gemini AI -analyysi uudelleen", key=f"regen_ai_{selected_ticker}"):
+                            ai_cache.pop(cache_key, None)
+                            st.rerun()
+                    else:
+                        btn_col, info_col = st.columns([1, 2])
+                        run_ai = btn_col.button(
+                            "✨ Luo Gemini AI -analyysi",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"run_ai_{selected_ticker}"
                         )
+                        info_col.caption(
+                            f"Malli: `{selected_gemini_model}` · Taso: `{selected_thinking_level}` "
+                            f"(ruuhkassa automaattinen varamalli `{FALLBACK_GEMINI_MODEL}`)"
+                        )
+
+                        if run_ai:
+                            try:
+                                with st.spinner(f"Yhdistetään malliin `{selected_gemini_model}`..."):
+                                    stream_gen = stream_gemini_analysis(
+                                        deep_data,
+                                        api_key=active_api_key,
+                                        model_name=selected_gemini_model,
+                                        thinking_level=selected_thinking_level,
+                                    )
+                                    full_text = st.write_stream(stream_gen)
+                                if full_text and isinstance(full_text, str):
+                                    ai_cache[cache_key] = full_text
+                            except Exception as err:
+                                st.warning(
+                                    f"Gemini API -kutsu ei onnistunut ({err}). "
+                                    "Kokeile hetken päästä uudelleen tai valitse kevyin malli (`gemini-3.5-flash-lite`). "
+                                    "Näytetään sääntöpohjainen pikatiivistelmä."
+                                )
+                                fallback_text = build_rule_based_analysis(deep_data, has_api_key=True)
+                                st.markdown(f"<div class='ai-box'>{fallback_text}</div>", unsafe_allow_html=True)
+                        else:
+                            quick_text = build_rule_based_analysis(deep_data, has_api_key=True)
+                            st.markdown(f"<div class='ai-box'>{quick_text}</div>", unsafe_allow_html=True)
                 else:
-                    analysis_text = generate_gemini_analysis(deep_data, api_key="", model_name=selected_gemini_model)
-                st.markdown(f"<div class='ai-box'>{analysis_text}</div>", unsafe_allow_html=True)
+                    quick_text = build_rule_based_analysis(deep_data, has_api_key=False)
+                    st.markdown(f"<div class='ai-box'>{quick_text}</div>", unsafe_allow_html=True)
 
             with tab2:
                 st.markdown("#### 📈 Toteutuneet keskeiset talousluvut (viimeiset 3 vuotta)")
