@@ -1,0 +1,83 @@
+{
+  "updated_at_utc": "2026-12-23T04:12:09Z",
+  "mode": "full",
+  "duration_seconds": 999.2,
+  "total_targets": 1846,
+  "total_analyzed": 1765,
+  "total_no_data": 75,
+  "total_skipped_dead": 0,
+  "total_rate_limited": 6,
+  "total_errors": 0,
+  "per_market": [
+    {
+      "region": "USA (S&P 500)",
+      "targets": 503,
+      "analyzed": 503,
+      "no_data": 0,
+      "skipped_dead": 0,
+      "rate_limited": 0,
+      "errors": 0,
+      "retried": 8,
+      "recovered_on_retry": 8,
+      "used_fallback_list": false,
+      "fast_mode": false,
+      "cached": true
+    },
+    {
+      "region": "Suomi",
+      "targets": 195,
+      "analyzed": 195,
+      "no_data": 0,
+      "skipped_dead": 0,
+      "rate_limited": 0,
+      "errors": 0,
+      "retried": 0,
+      "recovered_on_retry": 0,
+      "used_fallback_list": false,
+      "fast_mode": false,
+      "cached": true
+    },
+    {
+      "region": "Ruotsi",
+      "targets": 730,
+      "analyzed": 653,
+      "no_data": 75,
+      "skipped_dead": 0,
+      "rate_limited": 2,
+      "errors": 0,
+      "retried": 143,
+      "recovered_on_retry": 141,
+      "used_fallback_list": false,
+      "fast_mode": false,
+      "cached": true
+    },
+    {
+      "region": "Tanska",
+      "targets": 139,
+      "analyzed": 139,
+      "no_data": 0,
+      "skipped_dead": 0,
+      "rate_limited": 0,
+      "errors": 0,
+      "retried": 0,
+      "recovered_on_retry": 0,
+      "used_fallback_list": false,
+      "fast_mode": false,
+      "cached": true
+    },
+    {
+      "region": "Norja",
+      "targets": 279,
+      "analyzed": 275,
+      "no_data": 0,
+      "skipped_dead": 0,
+      "rate_limited": 4,
+      "errors": 0,
+      "retried": 83,
+      "recovered_on_retry": 79,
+      "used_fallback_list": false,
+      "fast_mode": false,
+      "cached": true
+    }
+  ]
+}
