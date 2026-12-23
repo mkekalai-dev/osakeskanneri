@@ -268,7 +268,7 @@ def batch_fetch_ath_and_active(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
                     interval="1mo",
                     group_by="ticker",
                     auto_adjust=True,
-                    threads=False,
+                    threads=8,
                     progress=False,
                     timeout=15,
                 )
@@ -581,30 +581,32 @@ def _get_market_tickers(region):
 
 
 def _execute_market_scan(region, tickers, used_fallback=False, fast_mode=False, progress_cb=None):
-    """Suorittaa yhden markkinan skannauksen: esisuodattaa kuolleet symbolit + rinnakkaishaku + jäähdyttelykierros."""
+    """Suorittaa yhden markkinan skannauksen: rinnakkainen 5v ATH-erähaku + yhtiöanalyysi + jäähdyttelykierros."""
     unique_tickers = list(dict.fromkeys(tickers))
 
     if progress_cb:
-        progress_cb(0, max(len(unique_tickers), 1), f"{region}: haetaan 5v hintahistoria & suodatetaan kuolleet symbolit...")
+        progress_cb(0, max(len(unique_tickers), 1), f"{region}: haetaan 5v huippukurssit ({len(unique_tickers)} kohdetta)...")
 
     if batch_fetch_ath_highs is _DEFAULT_BATCH_ATH_FN:
-        ath_map, dead_tickers = batch_fetch_ath_and_active(unique_tickers)
+        ath_map, _ = batch_fetch_ath_and_active(unique_tickers)
     else:
         ath_map = batch_fetch_ath_highs(unique_tickers)
-        dead_tickers = set()
 
+    # Emme pudota yhtiöitä pois pelkän 5v kuukausihistorian puuttumisen/aikakatkaisun perusteella
+    # (esim. ATEA.OL, BAKKA.OL), koska Yahoo Screener & S&P 500 -listat ovat jo aktiivisia.
+    dead_tickers = set()
     results_by_sym = {}
-    no_data_syms = set(dead_tickers)
-    active_tickers = [s for s in unique_tickers if s not in dead_tickers]
+    no_data_syms = set()
+    active_tickers = unique_tickers
     retry_syms = []
 
     total_active = len(active_tickers)
     completed_active = 0
     if progress_cb:
         progress_cb(
-            len(dead_tickers),
-            max(len(unique_tickers), 1),
-            f"{region}: analysoidaan {total_active} aktiivista yhtiötä ({len(dead_tickers)} kuollutta ohitettu)...",
+            0,
+            max(total_active, 1),
+            f"{region}: analysoidaan {total_active} yhtiötä...",
         )
 
     # Kierros 1: nopea rinnakkaishaku (8 säiettä fast-tilassa, 5 säiettä täydessä tilassa)
@@ -632,9 +634,9 @@ def _execute_market_scan(region, tickers, used_fallback=False, fast_mode=False, 
 
             if progress_cb and (completed_active % 15 == 0 or completed_active == total_active):
                 progress_cb(
-                    len(dead_tickers) + completed_active,
-                    max(len(unique_tickers), 1),
-                    f"{region}: {completed_active}/{total_active} aktiivista tarkistettu ({len(results_by_sym)} analysoitu)...",
+                    completed_active,
+                    max(total_active, 1),
+                    f"{region}: {completed_active}/{total_active} tarkistettu ({len(results_by_sym)} analysoitu)...",
                 )
 
     # Kierros 2: jäähdyttely + uudelleenyritys vain ohimeneville virheille / rate limiteille
