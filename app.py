@@ -11,10 +11,11 @@ UUTTA: Interaktiivinen AI-Yhteenveto valitusta osakkeesta:
 import sys
 import io
 import os
+import json
 import math
 import time
 import random
-from datetime import datetime
+from datetime import datetime, timezone
 import concurrent.futures
 import requests
 import pandas as pd
@@ -23,10 +24,16 @@ import streamlit as st
 
 # Skannauksen vakaus- ja rinnakkaisuusparametrit
 MAX_WORKERS_PRIMARY = 5
+MAX_WORKERS_FAST = 8
 MAX_WORKERS_RETRY = 2
 RETRY_COOLDOWN_SECONDS = 2.5
 ATH_BATCH_CHUNK_SIZE = 100
 MAX_CACHEABLE_FAILURE_RATIO = 0.10
+
+ALL_MARKETS = ["USA (S&P 500)", "Suomi", "Ruotsi", "Tanska", "Norja"]
+SNAPSHOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+SNAPSHOT_CSV_PATH = os.path.join(SNAPSHOT_DIR, "scan_snapshot.csv")
+SNAPSHOT_META_PATH = os.path.join(SNAPSHOT_DIR, "scan_meta.json")
 
 STRING_DISPLAY_COLUMNS = [
     'Sektori', 'Fwd P/E 27', 'Fwd P/E 28', 'EV/EBIT', 'FCF Yield (%)',
@@ -173,16 +180,23 @@ def _is_rate_limit_error(exc):
     )
 
 
-def batch_fetch_ath_highs(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
-    """Hakee 5 vuoden huippukurssit (ATH) erissä kuukausidatasta ylimääräisten API-kutsujen välttämiseksi."""
+def batch_fetch_ath_and_active(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
+    """Hakee 5v ATH-huiput erissä ja tunnistaa samalla kuolleet/delistatut symbolit ilman dataa.
+
+    Palauttaa (ath_map, dead_tickers). Symboli merkitään kuolleeksi vain, jos erän lataus
+    onnistui (palautti dataa) mutta kyseisellä symbolilla ei ollut yhtään positiivista kurssia.
+    """
     unique_syms = list(dict.fromkeys(symbols))
     if not unique_syms:
-        return {}
+        return {}, set()
 
     ath_map = {}
+    dead_tickers = set()
+
     for start_idx in range(0, len(unique_syms), chunk_size):
         chunk = unique_syms[start_idx:start_idx + chunk_size]
         df = None
+        chunk_ok = False
         for attempt in range(2):
             try:
                 df = yf.download(
@@ -195,6 +209,8 @@ def batch_fetch_ath_highs(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
                     progress=False,
                     timeout=15,
                 )
+                if df is not None and not df.empty:
+                    chunk_ok = True
                 break
             except Exception as exc:
                 if attempt == 0 and _is_rate_limit_error(exc):
@@ -203,7 +219,8 @@ def batch_fetch_ath_highs(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
                     df = None
                     break
 
-        if df is not None and not df.empty:
+        if chunk_ok and df is not None and not df.empty:
+            found_in_chunk = set()
             if isinstance(df.columns, pd.MultiIndex):
                 level0 = set(df.columns.get_level_values(0))
                 for sym in chunk:
@@ -216,6 +233,7 @@ def batch_fetch_ath_highs(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
                                     val = float(highs.max())
                                     if math.isfinite(val) and val > 0:
                                         ath_map[sym] = val
+                                        found_in_chunk.add(sym)
                         except Exception:
                             continue
             elif len(chunk) == 1 and 'High' in df.columns:
@@ -225,13 +243,29 @@ def batch_fetch_ath_highs(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
                         val = float(highs.max())
                         if math.isfinite(val) and val > 0:
                             ath_map[chunk[0]] = val
+                            found_in_chunk.add(chunk[0])
                 except Exception:
                     pass
 
-        if start_idx + chunk_size < len(unique_syms):
-            time.sleep(0.2)
+            # Merkitään kuolleiksi vain jos erästä oikeasti saatiin dataa muille symboleille
+            if found_in_chunk:
+                for sym in chunk:
+                    if sym not in found_in_chunk:
+                        dead_tickers.add(sym)
 
+        if start_idx + chunk_size < len(unique_syms):
+            time.sleep(0.15)
+
+    return ath_map, dead_tickers
+
+
+def batch_fetch_ath_highs(symbols, chunk_size=ATH_BATCH_CHUNK_SIZE):
+    """Hakee 5 vuoden huippukurssit (ATH) erissä kuukausidatasta ylimääräisten API-kutsujen välttämiseksi."""
+    ath_map, _ = batch_fetch_ath_and_active(symbols, chunk_size=chunk_size)
     return ath_map
+
+
+_DEFAULT_BATCH_ATH_FN = batch_fetch_ath_highs
 
 
 def _fetch_ticker_info_with_retry(sym, max_retries=3):
@@ -264,8 +298,12 @@ def _fetch_ticker_info_with_retry(sym, max_retries=3):
     return None, None, last_status
 
 
-def analyze_ticker(sym, region, ath_map=None):
-    """Analysoi yksittäisen osakkeen fundamentit. Palauttaa (record_dict | None, status)."""
+def analyze_ticker(sym, region, ath_map=None, fast_mode=False):
+    """Analysoi yksittäisen osakkeen fundamentit.
+
+    fast_mode=True tekee vain 1 Yahoo-kutsun (t.info) 3× nopeampaan live-päivitykseen.
+    fast_mode=False hakee lisäksi t.earnings_estimate ja t.cashflow (omien ostot & tarkka P/E 28).
+    """
     t, i, status = _fetch_ticker_info_with_retry(sym)
     if status != "ok" or not i:
         return None, status
@@ -312,28 +350,45 @@ def analyze_ticker(sym, region, ath_map=None):
 
         # Forward P/E 2027 ja 2028
         pe27, pe28 = None, None
-        try:
-            ee = t.earnings_estimate
-            if ee is not None and not ee.empty and '+1y' in ee.index:
-                eps27 = float(ee.loc['+1y', 'avg'])
-                growth = float(ee.loc['+1y', 'growth']) if ('growth' in ee.columns and pd.notna(ee.loc['+1y', 'growth'])) else None
-                if not growth or growth == 0:
-                    growth = float(i.get('earningsGrowth') or 0.09)
-                if eps27 > 0:
-                    pe27 = round(price / eps27, 1)
-                    eps28 = eps27 * (1 + growth)
-                    if eps28 > 0:
-                        pe28 = round(price / eps28, 1)
-        except Exception:
-            pass
+        if not fast_mode:
+            try:
+                ee = t.earnings_estimate
+                if ee is not None and not ee.empty and '+1y' in ee.index:
+                    eps27 = float(ee.loc['+1y', 'avg'])
+                    growth = float(ee.loc['+1y', 'growth']) if ('growth' in ee.columns and pd.notna(ee.loc['+1y', 'growth'])) else None
+                    if not growth or growth == 0:
+                        growth = float(i.get('earningsGrowth') or 0.09)
+                    if eps27 > 0:
+                        pe27 = round(price / eps27, 1)
+                        eps28 = eps27 * (1 + growth)
+                        if eps28 > 0:
+                            pe28 = round(price / eps28, 1)
+            except Exception:
+                pass
 
         if pe27 is None and i.get('forwardPE'):
-            pe27 = round(i.get('forwardPE'), 1)
+            try:
+                fpe = float(i.get('forwardPE'))
+                if math.isfinite(fpe) and fpe > 0:
+                    pe27 = round(fpe, 1)
+                    if pe28 is None:
+                        eg = i.get('earningsGrowth')
+                        if eg is not None and _is_number(eg) and -0.3 < float(eg) < 1.0:
+                            pe28 = round(fpe / (1.0 + float(eg)), 1)
+            except Exception:
+                pass
 
         # Omistajapalautus TTM (Osingot + Omien osakkeiden ostot) + Vapaa kassavirta (FCF)
         div_y, bb_y, tot_yield = 0.0, 0.0, 0.0
         fcf_raw = i.get('freeCashflow')
-        if market_cap and market_cap > 0:
+
+        if fast_mode:
+            # 1-kutsun tila: käytetään t.info:n trailingAnnualDividendYield (aina desimaaliluku)
+            tady = i.get('trailingAnnualDividendYield')
+            if tady is not None and _is_number(tady) and float(tady) >= 0:
+                div_y = round(float(tady) * 100, 2)
+                tot_yield = div_y
+        elif market_cap and market_cap > 0:
             try:
                 cf = t.cashflow
                 if cf is not None and not cf.empty:
@@ -462,20 +517,43 @@ def _get_market_tickers(region):
     return nordics.get(region, []), used_fallback
 
 
-def _execute_market_scan(region, tickers, used_fallback=False):
-    """Suorittaa yhden markkinan skannauksen maltillisella rinnakkaisuudella + jäähdyttelykierroksella."""
+def _execute_market_scan(region, tickers, used_fallback=False, fast_mode=False, progress_cb=None):
+    """Suorittaa yhden markkinan skannauksen: esisuodattaa kuolleet symbolit + rinnakkaishaku + jäähdyttelykierros."""
     unique_tickers = list(dict.fromkeys(tickers))
-    ath_map = batch_fetch_ath_highs(unique_tickers)
+
+    if progress_cb:
+        progress_cb(0, max(len(unique_tickers), 1), f"{region}: haetaan 5v hintahistoria & suodatetaan kuolleet symbolit...")
+
+    if batch_fetch_ath_highs is _DEFAULT_BATCH_ATH_FN:
+        ath_map, dead_tickers = batch_fetch_ath_and_active(unique_tickers)
+    else:
+        ath_map = batch_fetch_ath_highs(unique_tickers)
+        dead_tickers = set()
 
     results_by_sym = {}
-    no_data_syms = set()
+    no_data_syms = set(dead_tickers)
+    active_tickers = [s for s in unique_tickers if s not in dead_tickers]
     retry_syms = []
 
-    # Kierros 1: maltillinen rinnakkaisuus
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS_PRIMARY) as executor:
-        future_map = {executor.submit(analyze_ticker, s, region, ath_map): s for s in unique_tickers}
+    total_active = len(active_tickers)
+    completed_active = 0
+    if progress_cb:
+        progress_cb(
+            len(dead_tickers),
+            max(len(unique_tickers), 1),
+            f"{region}: analysoidaan {total_active} aktiivista yhtiötä ({len(dead_tickers)} kuollutta ohitettu)...",
+        )
+
+    # Kierros 1: nopea rinnakkaishaku (8 säiettä fast-tilassa, 5 säiettä täydessä tilassa)
+    primary_workers = MAX_WORKERS_FAST if fast_mode else MAX_WORKERS_PRIMARY
+    with concurrent.futures.ThreadPoolExecutor(max_workers=primary_workers) as executor:
+        future_map = {
+            executor.submit(analyze_ticker, s, region, ath_map, fast_mode): s
+            for s in active_tickers
+        }
         for future in concurrent.futures.as_completed(future_map):
             sym = future_map[future]
+            completed_active += 1
             try:
                 res, status = future.result()
             except Exception:
@@ -489,15 +567,31 @@ def _execute_market_scan(region, tickers, used_fallback=False):
             else:
                 retry_syms.append(sym)
 
+            if progress_cb and (completed_active % 15 == 0 or completed_active == total_active):
+                progress_cb(
+                    len(dead_tickers) + completed_active,
+                    max(len(unique_tickers), 1),
+                    f"{region}: {completed_active}/{total_active} aktiivista tarkistettu ({len(results_by_sym)} analysoitu)...",
+                )
+
     # Kierros 2: jäähdyttely + uudelleenyritys vain ohimeneville virheille / rate limiteille
     still_rate_limited = set()
     still_error = set()
     recovered_count = 0
 
     if retry_syms:
+        if progress_cb:
+            progress_cb(
+                len(unique_tickers),
+                max(len(unique_tickers), 1),
+                f"{region}: yritetään uudelleen {len(retry_syms)} rajoitettua yhtiötä...",
+            )
         time.sleep(RETRY_COOLDOWN_SECONDS)
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS_RETRY) as executor:
-            future_map = {executor.submit(analyze_ticker, s, region, ath_map): s for s in retry_syms}
+            future_map = {
+                executor.submit(analyze_ticker, s, region, ath_map, fast_mode): s
+                for s in retry_syms
+            }
             for future in concurrent.futures.as_completed(future_map):
                 sym = future_map[future]
                 try:
@@ -526,21 +620,29 @@ def _execute_market_scan(region, tickers, used_fallback=False):
         "targets": len(unique_tickers),
         "analyzed": len(records),
         "no_data": len(no_data_syms),
+        "skipped_dead": len(dead_tickers),
         "rate_limited": len(still_rate_limited),
         "errors": len(still_error),
         "retried": len(retry_syms),
         "recovered_on_retry": recovered_count,
         "used_fallback_list": used_fallback,
+        "fast_mode": fast_mode,
         "cached": True,
     }
     return records, stats
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def _scan_single_market_cached(region):
+def _scan_single_market_cached(region, fast_mode=False, _progress_cb=None):
     """Välimuistittaa yksittäisen markkinan tulokset 6 tunniksi, jos skannaus onnistui luotettavasti."""
     tickers, used_fallback = _get_market_tickers(region)
-    records, stats = _execute_market_scan(region, tickers, used_fallback=used_fallback)
+    records, stats = _execute_market_scan(
+        region,
+        tickers,
+        used_fallback=used_fallback,
+        fast_mode=fast_mode,
+        progress_cb=_progress_cb,
+    )
 
     failed_count = stats["rate_limited"] + stats["errors"]
     failure_ratio = failed_count / stats["targets"] if stats["targets"] > 0 else 0.0
@@ -553,10 +655,10 @@ def _scan_single_market_cached(region):
     return records, stats
 
 
-def scan_single_market(region):
+def scan_single_market(region, fast_mode=False, progress_cb=None):
     """Hakee yksittäisen markkinan yhtiöt. Vajaita ajoja ei tallenneta välimuistiin."""
     try:
-        return _scan_single_market_cached(region)
+        return _scan_single_market_cached(region, fast_mode=fast_mode, _progress_cb=progress_cb)
     except _UncacheableScanResult as uncached:
         return uncached.records, uncached.stats
 
@@ -638,15 +740,90 @@ def _is_number(v):
         return False
 
 
-def run_cached_scan(selected_regions):
+def has_snapshot(csv_path=SNAPSHOT_CSV_PATH):
+    """Tarkistaa onko esiskannattu pikadata-tiedosto saatavilla."""
+    return os.path.exists(csv_path) and os.path.getsize(csv_path) > 0
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_snapshot_files(csv_path, meta_path, csv_mtime, meta_mtime):
+    """Lukee esiskannatun CSV- ja metadata-tiedoston välimuistiin."""
+    df = pd.read_csv(csv_path)
+    for col in STRING_DISPLAY_COLUMNS:
+        if col in df.columns:
+            df[col] = df[col].fillna("-").astype(str)
+    meta = {}
+    if meta_path and os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except Exception:
+            meta = {}
+    return df, meta
+
+
+def load_snapshot(selected_regions, csv_path=SNAPSHOT_CSV_PATH, meta_path=SNAPSHOT_META_PATH):
+    """Lataa valmiin päivittäisen esiskannauksen (<1 s) valituille markkinoille."""
+    if not has_snapshot(csv_path):
+        return None
+
+    try:
+        csv_mtime = os.path.getmtime(csv_path)
+        meta_mtime = os.path.getmtime(meta_path) if (meta_path and os.path.exists(meta_path)) else 0.0
+        df_all, meta = _load_snapshot_files(csv_path, meta_path, csv_mtime, meta_mtime)
+    except Exception:
+        return None
+
+    normalized_regions = tuple(sorted(dict.fromkeys(selected_regions)))
+    if 'Alue' in df_all.columns and normalized_regions:
+        df = df_all[df_all['Alue'].isin(normalized_regions)].reset_index(drop=True)
+    else:
+        df = df_all.copy().reset_index(drop=True)
+
+    meta_markets = [
+        m for m in (meta.get("per_market") or [])
+        if m.get("region") in normalized_regions
+    ]
+
+    summary = {
+        "source": "snapshot",
+        "mode": meta.get("mode", "full"),
+        "updated_at_utc": meta.get("updated_at_utc"),
+        "total_targets": sum(s.get("targets", 0) for s in meta_markets) if meta_markets else len(df),
+        "total_analyzed": len(df),
+        "total_no_data": sum(s.get("no_data", 0) for s in meta_markets),
+        "total_rate_limited": sum(s.get("rate_limited", 0) for s in meta_markets),
+        "total_errors": sum(s.get("errors", 0) for s in meta_markets),
+        "total_recovered": sum(s.get("recovered_on_retry", 0) for s in meta_markets),
+        "used_fallback_list": any(s.get("used_fallback_list", False) for s in meta_markets),
+        "uncached_markets": [],
+        "used_csv_fallback": False,
+        "per_market": meta_markets,
+    }
+    return df, summary
+
+
+def run_cached_scan(selected_regions, fast_mode=False, progress_bar=None, status_box=None):
     """Yhdistää valittujen markkinoiden välimuistitetut tulokset ilman että liukusäätimet käynnistävät uutta skannausta."""
     normalized_regions = tuple(sorted(dict.fromkeys(selected_regions)))
     all_records = []
     seen_symbols = set()
     per_market_stats = []
+    num_regions = max(len(normalized_regions), 1)
 
-    for region in normalized_regions:
-        records, stats = scan_single_market(region)
+    for idx, region in enumerate(normalized_regions):
+        def _cb(done, total, msg, _idx=idx):
+            if progress_bar is not None:
+                frac = (_idx + min(done / max(total, 1), 1.0)) / num_regions
+                progress_bar.progress(min(max(frac, 0.0), 1.0))
+            if status_box is not None:
+                status_box.caption(f"⚡ {msg}")
+
+        records, stats = scan_single_market(
+            region,
+            fast_mode=fast_mode,
+            progress_cb=_cb if (progress_bar is not None or status_box is not None) else None,
+        )
         per_market_stats.append(stats)
         for rec in records:
             sym = rec.get("Symboli")
@@ -654,7 +831,13 @@ def run_cached_scan(selected_regions):
                 seen_symbols.add(sym)
                 all_records.append(rec)
 
+        if progress_bar is not None:
+            progress_bar.progress(min((idx + 1) / num_regions, 1.0))
+
     summary = {
+        "source": "live",
+        "mode": "fast" if fast_mode else "full",
+        "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "total_targets": sum(s["targets"] for s in per_market_stats),
         "total_analyzed": len(all_records),
         "total_no_data": sum(s["no_data"] for s in per_market_stats),
@@ -1568,22 +1751,70 @@ def main():
         st.session_state["gemini_thinking_level"] = selected_thinking_level
 
         st.divider()
-        if st.button("🔄 Pakota päivitys (Tyhjennä välimuisti)", use_container_width=True):
+        snapshot_available = has_snapshot()
+        current_mode = st.session_state.get("data_source_mode", "snapshot" if snapshot_available else "live")
+
+        if st.button("⚡ Live-päivitys nyt (nopea haku)", use_container_width=True, help="Hakee tuoreimmat kurssit ja tunnusluvut suoraan Yahoo Financesta 1-kutsun pikatilassa (~30–60 s)."):
             st.cache_data.clear()
             st.session_state.pop("ai_analyses", None)
+            st.session_state["data_source_mode"] = "live"
             st.rerun()
+
+        if snapshot_available and current_mode == "live":
+            if st.button("📦 Palaa päivän pikadataan", use_container_width=True, help="Lataa GitHub Actionsin päivittäin esilaskeman täyden datan (< 1 s, sis. omien ostot & tarkka P/E 28)."):
+                st.session_state["data_source_mode"] = "snapshot"
+                st.rerun()
 
     if not selected_markets:
         st.info("Valitse vähintään yksi markkina vasemman reunan sivupalkista.")
         st.stop()
 
-    # Ladataan data (markkinakohtaisesti välimuistitettu; liukusäätimet eivät käynnistä uutta hakua)
-    with st.spinner("⚡ Haetaan ja analysoidaan pörssidatoja..."):
-        df_raw, scan_summary = run_cached_scan(selected_markets)
+    # Ladataan data: ensisijaisesti päivittäinen esiskannaus (<1 s), tai pyydettäessä nopea live-skannaus
+    df_raw = pd.DataFrame()
+    scan_summary = None
+
+    use_snapshot = snapshot_available and st.session_state.get("data_source_mode", "snapshot") == "snapshot"
+    if use_snapshot:
+        snap_res = load_snapshot(selected_markets)
+        if snap_res is not None:
+            df_raw, scan_summary = snap_res
+
+    if scan_summary is None:
+        prog_holder = st.empty()
+        status_holder = st.empty()
+        progress_bar = prog_holder.progress(0.0)
+        status_holder.caption("⚡ Käynnistetään nopea live-skannaus (kuolleet symbolit ohitetaan automaattisesti)...")
+        try:
+            df_raw, scan_summary = run_cached_scan(
+                selected_markets,
+                fast_mode=True,
+                progress_bar=progress_bar,
+                status_box=status_holder,
+            )
+        finally:
+            prog_holder.empty()
+            status_holder.empty()
 
     if df_raw.empty:
         st.warning("Ei dataa saatavilla tai valituilta markkinoilta ei löytynyt kohteita.")
         st.stop()
+
+    # Näytetään datan lähde ja tuoreus selkeästi
+    updated_ts = scan_summary.get("updated_at_utc") or ""
+    if updated_ts:
+        try:
+            dt_utc = datetime.fromisoformat(updated_ts.replace("Z", "+00:00"))
+            ts_label = dt_utc.strftime("%d.%m.%Y klo %H:%M UTC")
+        except Exception:
+            ts_label = updated_ts
+    else:
+        ts_label = "juuri nyt"
+
+    if scan_summary.get("source") == "snapshot":
+        st.caption(f"⚡ **Päivän pikadata** (päivitetty {ts_label} · täysi skannaus, sis. omien ostot & P/E 28)")
+    else:
+        mode_txt = "nopea 1-kutsun haku" if scan_summary.get("mode") == "fast" else "täysi haku"
+        st.caption(f"🔴 **Live-data** (päivitetty {ts_label} · {mode_txt})")
 
     # Täytetään sektorisuodatin ladatuista sektoreista (tyhjä = kaikki sektorit)
     available_sectors = sorted(df_raw['Sektori'].dropna().unique().tolist()) if 'Sektori' in df_raw.columns else []
