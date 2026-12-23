@@ -1,0 +1,48 @@
+name: Päivitä osakeskannerin pikadata
+
+on:
+  schedule:
+    # Arkipäivisin klo 21:30 UTC (USA-pörssien sulkeuduttua / klo 23:30 Suomen talviaikaa)
+    - cron: '30 21 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-scan-snapshot
+  cancel-in-progress: true
+
+jobs:
+  update-snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt lxml
+
+      - name: Run full market scan and build snapshot
+        run: python scripts/update_snapshot.py
+
+      - name: Commit and push updated snapshot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/scan_snapshot.csv data/scan_meta.json
+          if git diff --cached --quiet; then
+            echo "Ei muutoksia pikadatassa."
+          else
+            git commit -m "chore: päivitä päivän osakeskannerin pikadata ($(date -u +%Y-%m-%d))"
+            git push
+          fi
