@@ -114,42 +114,105 @@ def fetch_sp500_tickers():
         return list(FALLBACK_SP500), True
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def _fetch_nordic_tickers_live():
-    """Hakee Pohjoismaiden pörssilistat dynaamisesti avoimesta pörssidatasta. Nostaa virheen epäonnistuessa."""
+NORDIC_YAHOO_REGIONS = {
+    "Suomi": ("fi", ".HE"),
+    "Ruotsi": ("se", ".ST"),
+    "Tanska": ("dk", ".CO"),
+    "Norja": ("no", ".OL"),
+}
+
+
+def _fetch_nordic_region_from_yahoo(region_code, suffix):
+    """Hakee aktiiviset pohjoismaiset osakkeet suoraan Yahoo Financen Equity Screeneristä."""
+    from yfinance import EquityQuery
+
+    query = EquityQuery('and', [
+        EquityQuery('eq', ['region', region_code]),
+        EquityQuery('gt', ['intradaymarketcap', 0]),
+    ])
+
+    symbols = []
+    offset = 0
+    page_size = 250
+    while offset < 2500:
+        res = yf.screen(
+            query,
+            size=page_size,
+            offset=offset,
+            sortField='intradaymarketcap',
+            sortAsc=False,
+        )
+        quotes = res.get('quotes') or []
+        if not quotes:
+            break
+        for q in quotes:
+            sym = str(q.get('symbol') or '').strip().upper()
+            if sym and sym.endswith(suffix):
+                symbols.append(sym)
+        offset += len(quotes)
+        total = int(res.get('total') or 0)
+        if offset >= total or len(quotes) < page_size:
+            break
+
+    return list(dict.fromkeys(symbols))
+
+
+def _fetch_nordic_tickers_from_investpy():
+    """Varalähde (siivottu investpy CSV), jos Yahoo Screener ei ole tavoitettavissa."""
     url = 'https://raw.githubusercontent.com/alvarobartt/investpy/master/investpy/resources/stocks.csv'
     r = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=15)
     r.raise_for_status()
     df = pd.read_csv(io.StringIO(r.text))
 
-    # Suomi (.HE)
+    def clean_share_class(s, suffix):
+        s = str(s).strip()
+        lower_s = s.lower()
+        if lower_s.endswith('pref') and len(s) > 4:
+            return f"{s[:-4].upper()}-PREF{suffix}"
+        if len(s) > 1 and s[-1] in ('a', 'b', 'c', 'd', 'r'):
+            return f"{s[:-1].upper()}-{s[-1].upper()}{suffix}"
+        return f"{s.upper()}{suffix}"
+
     fi = df[df['country'] == 'finland']['symbol'].dropna().apply(lambda s: f"{str(s).strip().upper()}.HE").tolist()
+    se = df[df['country'] == 'sweden']['symbol'].dropna().apply(lambda s: clean_share_class(s, '.ST')).tolist()
+    dk = df[df['country'] == 'denmark']['symbol'].dropna().apply(lambda s: clean_share_class(s, '.CO')).tolist()
+    no = df[df['country'] == 'norway']['symbol'].dropna().apply(
+        lambda s: f"{str(s).strip().upper().removesuffix('-ME')}.OL"
+    ).tolist()
 
-    # Ruotsi (.ST)
-    def clean_swe(s):
-        s = str(s).strip()
-        if len(s) > 1 and s[-1] in ['a', 'b']:
-            return f"{s[:-1].upper()}-{s[-1].upper()}.ST"
-        return f"{s.upper()}.ST"
-    se = df[df['country'] == 'sweden']['symbol'].dropna().apply(clean_swe).tolist()
-
-    # Tanska (.CO)
-    def clean_dk(s):
-        s = str(s).strip()
-        if len(s) > 1 and s[-1] in ['a', 'b']:
-            return f"{s[:-1].upper()}-{s[-1].upper()}.CO"
-        return f"{s.upper()}.CO"
-    dk = df[df['country'] == 'denmark']['symbol'].dropna().apply(clean_dk).tolist()
-
-    # Norja (.OL)
-    no = df[df['country'] == 'norway']['symbol'].dropna().apply(lambda s: f"{str(s).strip().upper()}.OL").tolist()
-
-    nordics = {
+    return {
         "Suomi": list(dict.fromkeys(fi)),
         "Ruotsi": list(dict.fromkeys(se)),
         "Tanska": list(dict.fromkeys(dk)),
         "Norja": list(dict.fromkeys(no)),
     }
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _fetch_nordic_tickers_live():
+    """Hakee Pohjoismaiden aktiiviset pörssilistat suoraan Yahoo Financen omasta screeneristä."""
+    nordics = {}
+    yahoo_ok = True
+
+    for country_name, (region_code, suffix) in NORDIC_YAHOO_REGIONS.items():
+        try:
+            syms = _fetch_nordic_region_from_yahoo(region_code, suffix)
+            if syms:
+                nordics[country_name] = syms
+            else:
+                yahoo_ok = False
+        except Exception:
+            yahoo_ok = False
+
+    if not yahoo_ok:
+        try:
+            csv_fallback = _fetch_nordic_tickers_from_investpy()
+            for country_name in NORDIC_YAHOO_REGIONS:
+                if not nordics.get(country_name) and csv_fallback.get(country_name):
+                    nordics[country_name] = csv_fallback[country_name]
+        except Exception:
+            pass
+
     if not any(nordics.values()):
         raise ValueError("Pohjoismaiden ticker-lista on tyhjä")
     return nordics
